@@ -1,0 +1,7 @@
+{
+  "name": "ASA",
+  "vendor_name": "Cisco",
+  "streamNames": [
+    "cisco_asa"
+  ]
+}

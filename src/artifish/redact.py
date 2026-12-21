@@ -14,18 +14,43 @@ _SECRET_KEY = re.compile(
     r"|(^|_)(token|pat|pwd|auth)$)",
     re.IGNORECASE,
 )
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 
 _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(hf_|sk-(?:ant-|proj-)?|gh[pousr]_|github_pat_|xox[abprs]-)[\w-]{8,}"), MASK),
-    (re.compile(r"\bAKIA[0-9A-Z]{16}\b"), MASK),
-    (re.compile(r"\b(Bearer|Basic)\s+[\w.~+/=-]{8,}", re.IGNORECASE), rf"\1 {MASK}"),
-    # user:password@host inside URLs
-    (re.compile(r"(://[^\s/:@]+:)[^\s/@]+(@)"), rf"\1{MASK}\2"),
-    # key=value and "key": "value" pairs whose key names a secret
+    (re.compile(r"\bA(?:KIA|SIA)[0-9A-Z]{16}\b"), MASK),
+    # A PEM block may have been cut off, so the end marker is optional.
     (
         re.compile(
-            r"""((?:[\w-]*(?:passw(?:or)?d|secret|api[_-]?key|access[_-]?key)[\w-]*"""
-            r"""|[\w-]*[_-]token|token)["']?\s*[=:]\s*["']?)([^\s"'&,;}]{4,})""",
+            r"-----BEGIN [A-Z ]{0,30}PRIVATE KEY-----.*?"
+            r"(?:-----END [A-Z ]{0,30}PRIVATE KEY-----|\Z)",
+            re.DOTALL,
+        ),
+        MASK,
+    ),
+    (re.compile(r"\beyJ[\w-]{8,}\.[\w-]{8,}\.[\w-]*"), MASK),
+    (
+        re.compile(
+            r"""(authorization["']?\s{0,4}[:=]\s{0,4}["']?(?:Bearer|Basic)\s+)[^\s"',;]+""",
+            re.IGNORECASE,
+        ),
+        rf"\1{MASK}",
+    ),
+    # Elsewhere, "Bearer authentication" is prose; a token this long contains a digit or symbol.
+    (
+        re.compile(r"\b(Bearer|Basic)\s+(?=[\w.~+/=-]*[\d.~+/=_-])[\w.~+/=-]{8,}", re.IGNORECASE),
+        rf"\1 {MASK}",
+    ),
+    # user:password@host inside URLs
+    (re.compile(r"(://[^\s/:@]+:)[^\s/@]+(@)"), rf"\1{MASK}\2"),
+    # key=value, key: value and "key": "value" pairs whose key names a secret.
+    # A space before the colon is prose ("Invalid password : local database").
+    # The match starts at the key word itself: allowing an arbitrary prefix here
+    # makes the search quadratic on long unbroken strings.
+    (
+        re.compile(
+            r"""((?:(?:passw(?:or)?d|secret|api[_-]?key|access[_-]?key)[\w-]{0,32}"""
+            r"""|(?<![a-z0-9])token)["']?(?:\s*=|:)\s*["']?)([^\s"'&,;}]{4,})""",
             re.IGNORECASE,
         ),
         rf"\1{MASK}",
@@ -35,7 +60,7 @@ _PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 def is_secret_key(name: str) -> bool:
     """Whether a setting with this name should never be displayed."""
-    return bool(_SECRET_KEY.search(name))
+    return bool(_SECRET_KEY.search(_CAMEL.sub("_", name).replace("-", "_")))
 
 
 def redact(text: str) -> str:

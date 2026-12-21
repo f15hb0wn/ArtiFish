@@ -1,0 +1,5 @@
+# Names that 'artifish data sanitize' and 'data syslog' must replace everywhere.
+# For real data, keep this file out of version control: it lists what is secret.
+internal_domains: [quillmere.example]
+organisations: [Quillmere, QuillmereStaff]
+usernames: [Tomas Quist, helena.verdane]

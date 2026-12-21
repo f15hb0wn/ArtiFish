@@ -212,8 +212,8 @@ class ChatClient:
             retry_after: float | None = None
             try:
                 response = self._http.request(method, self._path(path), json=json_body)
-            except httpx.TransportError as exc:
-                if last:
+            except httpx.RequestError as exc:
+                if last or not isinstance(exc, httpx.TransportError):
                     raise self._transport_error(exc) from exc
             else:
                 if response.status_code < 400:

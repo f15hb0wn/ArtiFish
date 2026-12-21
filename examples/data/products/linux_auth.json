@@ -1,0 +1,7 @@
+{
+  "name": "Linux",
+  "vendor_name": "The Linux community",
+  "streamNames": [
+    "linux_auth"
+  ]
+}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 
 import pytest
 
@@ -12,7 +13,7 @@ from artifish.errors import ConfigError, DataError, EndpointError, MissingDepend
 from artifish.fsio import atomic_write_text, read_jsonl, write_jsonl
 from artifish.llm import ChatClient
 from artifish.reasoning import ReasoningFilter, split_reasoning
-from artifish.redact import MASK, RedactingFormatter, redact, redact_mapping
+from artifish.redact import MASK, RedactingFormatter, is_secret_key, redact, redact_mapping
 from fakes.openai_server import FakeOpenAI
 
 
@@ -99,6 +100,10 @@ def test_is_loopback(host, expected):
         "password=sup3rsecret",
         '{"api_key": "sup3rsecret"}',
         "SERPAPI_KEY_api_key: sup3rsecret",
+        "db_password_prod=sup3rsecret",
+        "access-token: sup3rsecret",
+        "-----BEGIN RSA PRIVATE KEY-----\nsup3rsecret\n-----END RSA PRIVATE KEY-----",
+        "jwt eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.sup3rsecret",
         "AKIAABCDEFGHIJKLMNOP",
     ],
 )
@@ -109,9 +114,35 @@ def test_redact_masks_credentials(text):
         assert secret not in result
 
 
-@pytest.mark.parametrize("text", ["max_new_tokens: 1536", "used 512 tokens", "monkey=banana"])
+@pytest.mark.parametrize(
+    "text",
+    [
+        "max_new_tokens: 1536",
+        "used 512 tokens",
+        "monkey=banana",
+        "Invalid password : local database",
+        "Basic authentication failed",
+    ],
+)
 def test_redact_leaves_ordinary_text(text):
     assert redact(text) == text
+
+
+def test_redaction_is_linear_on_long_unbroken_text():
+    started = time.perf_counter()
+    for filler in ("a", "a-", "password", "Bearer ", "-----BEGIN PRIVATE KEY-----"):
+        redact(filler * (200_000 // len(filler)))
+    assert time.perf_counter() - started < 5
+
+
+@pytest.mark.parametrize("name", ["api-key", "accessToken", "HF_TOKEN", "clientSecret", "auth"])
+def test_secret_key_names(name):
+    assert is_secret_key(name)
+
+
+@pytest.mark.parametrize("name", ["max_new_tokens", "tokens", "author", "path"])
+def test_ordinary_key_names(name):
+    assert not is_secret_key(name)
 
 
 def test_redact_mapping_masks_by_key():

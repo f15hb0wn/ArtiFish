@@ -170,6 +170,11 @@ cython_debug/
 #.idea/
 
 # ArtiFish working files
+/data/
 artifish_state/
 outputs/
 .ruff_cache/
+runs/
+merged/
+protect*.yaml
+!examples/data/protect.yaml

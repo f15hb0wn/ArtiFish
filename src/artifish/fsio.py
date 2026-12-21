@@ -54,7 +54,7 @@ def write_json(path: Path | str, value: Any) -> None:
 
 
 def write_jsonl(path: Path | str, rows: Iterable[dict[str, Any]]) -> int:
-    """Atomically write rows and return how many were written."""
+    """Write all rows or none. Returns their number."""
     lines = [json.dumps(row, ensure_ascii=False) for row in rows]
     atomic_write_text(path, "".join(f"{line}\n" for line in lines))
     return len(lines)

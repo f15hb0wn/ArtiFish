@@ -1,0 +1,7 @@
+{
+  "name": "FortiGate",
+  "vendor_name": "Fortinet",
+  "streamNames": [
+    "fortinet_fortigate"
+  ]
+}

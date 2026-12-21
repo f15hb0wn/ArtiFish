@@ -11,6 +11,10 @@ from typing import Any
 Reply = str | dict[str, Any] | Callable[[dict[str, Any]], "str | dict[str, Any]"]
 
 
+def _tool_delta(call: dict[str, Any]) -> dict[str, Any]:
+    return {"choices": [{"delta": {"tool_calls": [call]}}]}
+
+
 class FakeOpenAI:
     """Configure ``reply``/``failures``, then read ``requests`` afterwards.
 
@@ -23,6 +27,7 @@ class FakeOpenAI:
     def __init__(self, reply: Reply = "ok", *, models: list[str] | None = None) -> None:
         self.reply = reply
         self.models = models if models is not None else ["base-model"]
+        self.cards: dict[str, dict[str, Any]] = {}  # extra /v1/models fields by name
         self.failures: list[tuple[int, Any]] = []
         self.requests: list[tuple[str, dict[str, Any]]] = []
         self.headers: list[dict[str, str]] = []
@@ -33,7 +38,9 @@ class FakeOpenAI:
         self._lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._handler())
         self._server.daemon_threads = True
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
 
     @property
     def root(self) -> str:
@@ -80,7 +87,9 @@ class FakeOpenAI:
                 elif self.path == "/metrics":
                     self._send(200, fake.metrics, "text/plain")
                 elif self.path == "/v1/models":
-                    self._send(200, {"data": [{"id": m} for m in fake.models]})
+                    self._send(
+                        200, {"data": [{"id": m, **fake.cards.get(m, {})} for m in fake.models]}
+                    )
                 else:
                     self._send(404, {"error": {"message": f"no route {self.path}"}})
 
@@ -147,6 +156,14 @@ class FakeOpenAI:
                 # Three-character deltas split tags such as </think> across events.
                 for i in range(0, len(text), 3):
                     event({"choices": [{"delta": {"content": text[i : i + 3]}}]})
+                for index, call in enumerate(message.get("tool_calls") or ()):
+                    function = call["function"]
+                    head = {"index": index, "id": call.get("id", f"call_{index}")}
+                    event(_tool_delta({**head, "function": {"name": function["name"]}}))
+                    arguments = function["arguments"]
+                    for i in range(0, len(arguments), 5):
+                        part = {"index": index, "function": {"arguments": arguments[i : i + 5]}}
+                        event(_tool_delta(part))
                 if fake.truncate_stream:
                     return
                 event({"choices": [{"delta": {}, "finish_reason": finish}]})

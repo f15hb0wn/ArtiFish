@@ -35,15 +35,17 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-hub = ["huggingface-hub>=1.0,<2"]
+hub = ["huggingface-hub>=1.0,<3"]
 train = [
   "torch>=2.8",
   "transformers>=5.0,<6",
-  "trl>=1.0,<2",
+  "jinja2>=3.1",
   "peft>=0.18,<1",
   "datasets>=4.0",
   "accelerate>=1.10",
 ]
+# Unsloth pins older transformers and torch; give it its own virtualenv.
+unsloth = ["unsloth>=2026.7"]
 qlora = ["artifish[train]", "bitsandbytes>=0.48"]
 rag = [
   "chromadb>=1.3,<2",
@@ -56,6 +58,8 @@ rag = [
 cassandra = ["cassandra-driver>=3.29.3,<4"]
 ocr = ["pytesseract>=0.3.13", "pypdfium2>=4.30", "pillow>=11"]
 chat = ["gradio>=6.0,<7"]
+# Chat with a model loaded in this process instead of a server.
+local = ["artifish[chat,train]"]
 all = ["artifish[hub,train,rag,cassandra,chat]"]
 
 [dependency-groups]
@@ -75,6 +79,14 @@ artifish = "artifish.cli:main"
 Homepage = "https://ArtiFish.dev"
 Repository = "https://github.com/f15hb0wn/ArtiFish"
 Changelog = "https://github.com/f15hb0wn/ArtiFish/blob/main/CHANGELOG.md"
+
+[tool.uv]
+conflicts = [
+  [{ extra = "unsloth" }, { extra = "train" }],
+  [{ extra = "unsloth" }, { extra = "qlora" }],
+  [{ extra = "unsloth" }, { extra = "local" }],
+  [{ extra = "unsloth" }, { extra = "all" }],
+]
 
 [tool.hatch.version]
 path = "src/artifish/__init__.py"
@@ -103,7 +115,7 @@ extend-exclude = ["RAG", "chatbots", "dataset-creation", "fine-tuning"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "PTH", "RUF", "C4", "PL"]
-ignore = ["PLR0913", "PLR2004", "PLC0415", "PLR0911", "PLR0912", "PLR0915", "S101"]
+ignore = ["PLR0913", "PLR0917", "PLR2004", "PLC0415", "PLR0911", "PLR0912", "PLR0915", "S101"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S", "PLR", "PLW"]
