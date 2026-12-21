@@ -1,0 +1,131 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "artifish"
+dynamic = ["version"]
+description = "Toolkit for tuning, evaluating, grounding and deploying open-weight LLMs in cybersecurity."
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+authors = [{ name = "ArtiFish contributors" }]
+keywords = ["llm", "lora", "fine-tuning", "rag", "cybersecurity", "vllm", "evaluation"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: Information Technology",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: Security",
+]
+# The core install is deliberately light: data preparation, evaluation, the
+# promotion gate, benchmarking and the deployment helpers need no GPU stack.
+dependencies = [
+  "pydantic>=2.10,<3",
+  "pyyaml>=6.0.2,<7",
+  "httpx>=0.28,<1",
+  "typer>=0.15,<1",
+  "rich>=13.9",
+]
+
+[project.optional-dependencies]
+hub = ["huggingface-hub>=1.0,<2"]
+train = [
+  "torch>=2.8",
+  "transformers>=5.0,<6",
+  "trl>=1.0,<2",
+  "peft>=0.18,<1",
+  "datasets>=4.0",
+  "accelerate>=1.10",
+]
+qlora = ["artifish[train]", "bitsandbytes>=0.48"]
+rag = [
+  "chromadb>=1.3,<2",
+  "sentence-transformers>=5.0",
+  "pypdf>=6.0",
+  "python-docx>=1.1",
+  "python-pptx>=1.0",
+  "openpyxl>=3.1",
+]
+cassandra = ["cassandra-driver>=3.29.3,<4"]
+ocr = ["pytesseract>=0.3.13", "pypdfium2>=4.30", "pillow>=11"]
+chat = ["gradio>=6.0,<7"]
+all = ["artifish[hub,train,rag,cassandra,chat]"]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.3",
+  "pytest-cov>=6.0",
+  "ruff>=0.14",
+  "mypy>=1.18",
+  "types-PyYAML",
+  "build>=1.2",
+]
+
+[project.scripts]
+artifish = "artifish.cli:main"
+
+[project.urls]
+Homepage = "https://ArtiFish.dev"
+Repository = "https://github.com/f15hb0wn/ArtiFish"
+Changelog = "https://github.com/f15hb0wn/ArtiFish/blob/main/CHANGELOG.md"
+
+[tool.hatch.version]
+path = "src/artifish/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/artifish"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "docs", "recipes", "examples", "README.md", "CHANGELOG.md", "LICENSE", "settings.example.yaml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+pythonpath = ["tests"]
+markers = [
+  "integration: needs heavy optional dependencies (torch, chromadb, gradio)",
+  "docker: needs a Docker daemon",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src", "tests"]
+# The standalone 0.1 scripts are superseded by the package and kept as they were.
+extend-exclude = ["RAG", "chatbots", "dataset-creation", "fine-tuning"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "PTH", "RUF", "C4", "PL"]
+ignore = ["PLR0913", "PLR2004", "PLC0415", "PLR0911", "PLR0912", "PLR0915", "S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S", "PLR", "PLW"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["artifish", "fakes"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["typer.Option", "typer.Argument"]
+
+[tool.mypy]
+python_version = "3.11"
+packages = ["artifish"]
+mypy_path = "src"
+strict = true
+
+[[tool.mypy.overrides]]
+module = [
+  "torch.*", "transformers.*", "trl.*", "peft.*", "datasets.*", "accelerate.*", "unsloth.*",
+  "bitsandbytes.*", "chromadb.*", "sentence_transformers.*", "cassandra.*", "gradio.*",
+  "huggingface_hub.*", "pypdf.*", "docx.*", "pptx.*", "openpyxl.*", "pytesseract.*",
+  "pypdfium2.*", "PIL.*",
+]
+ignore_missing_imports = true
+follow_imports = "skip"
