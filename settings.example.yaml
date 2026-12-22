@@ -1,0 +1,106 @@
+# ArtiFish settings. Copy to settings.yaml (which git ignores) and edit.
+#
+# Every value shown is the default, so a setting you do not need can be deleted.
+# Any setting can also come from the environment, which wins over this file:
+#   ARTIFISH_<SECTION>__<FIELD>, for example ARTIFISH_ENDPOINT__BASE_URL
+# Keep secrets in the environment or in settings.yaml, never in this file.
+# In this file and in such names, an unknown section or setting is an error, so a
+# typo does not go unnoticed. An empty value switches an optional setting off and
+# is an error for one that needs a value.
+
+hub:
+  # Hugging Face token for gated or private models. HF_TOKEN works too.
+  # token:
+
+# The model used for training and for `artifish chat --local`, and the limits
+# every chat obeys.
+model:
+  id: Qwen/Qwen3-1.7B
+  # A downloaded copy; used instead of id when set.
+  # path: /models/my-model
+  # Needs an NVIDIA GPU and the qlora extra.
+  load_in_4bit: false
+  # Question, history, retrieved text and answer together must fit in this.
+  max_context_tokens: 8192
+  # Reasoning counts towards this; reasoning models need room to finish.
+  max_new_tokens: 2048
+  # 0 always picks the likeliest token; higher values vary more.
+  temperature: 0.2
+  top_p: 0.95
+
+# An OpenAI-compatible model server such as vLLM (see `artifish serve`).
+endpoint:
+  base_url: http://127.0.0.1:8000/v1
+  # api_key:
+  # Served model or adapter name. Needed only when the server offers several.
+  # model: my-adapter
+  timeout_s: 120
+  max_retries: 3
+
+# The model that grades answers in `artifish eval`. Same fields as endpoint.
+# Use a different model from the one being graded. Giving any of these a value
+# turns the judge on.
+# judge:
+#   base_url: http://127.0.0.1:8001/v1
+#   api_key:
+#   model: judge-model
+#   timeout_s: 120
+#   max_retries: 3
+
+# Document search (`artifish rag`).
+rag:
+  # Directory of documents to index. Setting it also turns document search on
+  # when the chat page opens.
+  # data_dir: /data/documents
+  # chroma, cassandra or memory
+  store: chroma
+  state_dir: artifish_state
+  chroma_path: artifish_state/chroma
+  collection: artifish_documents
+  # Changing the embedding model or the chunk sizes means indexing again.
+  embedding_model: BAAI/bge-base-en-v1.5
+  # Reorders candidates for accuracy. Leave empty to skip it and save time.
+  reranker_model: BAAI/bge-reranker-base
+  chunk_chars: 1200
+  chunk_overlap: 200
+  # Candidates fetched from the store, then passages given to the model.
+  candidate_k: 20
+  top_k: 5
+  # Raise it if irrelevant passages appear, lower it if good ones are missing.
+  min_similarity: 0.3
+  max_context_chars: 8000
+
+# Only used when rag.store is cassandra.
+cassandra:
+  hosts: [127.0.0.1]
+  port: 9042
+  keyspace: artifish
+  # username:
+  # password:
+  # Turn on for any cluster that is not on this machine.
+  ssl: false
+  # ca_cert: /etc/ssl/cassandra-ca.pem
+  # Use NetworkTopologyStrategy with 3 replicas per datacenter in production.
+  replication: {class: SimpleStrategy, replication_factor: 1}
+
+# Web search. The user's message is sent to the provider as the query.
+web:
+  # none, serpapi or searxng
+  provider: none
+  # serpapi_key:
+  # searxng_url: http://127.0.0.1:8080
+  max_results: 4
+  timeout_s: 15
+
+# The browser chat (`artifish chat web`).
+chat:
+  # Any address other than 127.0.0.1 needs the username and password below, and
+  # should sit behind a TLS reverse proxy.
+  host: 127.0.0.1
+  port: 7860
+  # username:
+  # At least 12 characters; common defaults are refused.
+  # password:
+  system_prompt: You are a careful cybersecurity assistant. Say so when you are unsure.
+  # Rated answers are saved here with their questions, readable by you only.
+  feedback_dir: artifish_state/feedback

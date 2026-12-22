@@ -1,0 +1,7 @@
+{
+  "name": "Windows",
+  "vendor_name": "Microsoft",
+  "streamNames": [
+    "microsoft_windows_security"
+  ]
+}

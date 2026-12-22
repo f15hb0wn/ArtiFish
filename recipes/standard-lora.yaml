@@ -1,0 +1,30 @@
+# LoRA in half precision on one GPU. Start here when the base model fits in
+# memory unquantized (roughly 2 GB per billion parameters, plus headroom).
+#
+#   artifish train check recipes/standard-lora.yaml --set dataset=data/train.jsonl
+#   artifish train run   recipes/standard-lora.yaml --set dataset=data/train.jsonl
+base_model: Qwen/Qwen3-1.7B
+dataset: data/train.jsonl
+eval_dataset: data/eval.jsonl
+output_dir: outputs/standard-lora
+
+lora:
+  # Raise to 32 for tens of thousands of varied examples. More rank also
+  # forgets more, so compare against the base model before going further.
+  rank: 16
+  alpha: 32
+  # All seven projections; adapting attention alone learns clearly less.
+  target_modules: [q_proj, k_proj, v_proj, o_proj, gate_proj, up_proj, down_proj]
+
+training:
+  epochs: 3
+  learning_rate: 2e-4    # about ten times a full fine-tuning rate
+  scheduler: cosine
+  warmup: 0.05           # fraction of all steps; 1 or more means steps
+  batch_size: 4
+  grad_accum: 2
+  max_length: 4096
+  packing: false         # a full row of logits is large with a big vocabulary
+  gradient_checkpointing: true
+  train_on: assistant
+  seed: 42

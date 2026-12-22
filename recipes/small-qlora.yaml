@@ -1,0 +1,12 @@
+# QLoRA for a consumer GPU. Needs: pip install 'artifish[qlora]'
+#
+# The 4-bit base is only used for training. Serve the adapter on the original
+# full-precision model.
+extends: standard-lora.yaml
+output_dir: outputs/small-qlora
+quantization: 4bit
+
+training:
+  batch_size: 1
+  grad_accum: 8
+  max_length: 2048

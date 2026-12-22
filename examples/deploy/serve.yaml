@@ -1,0 +1,40 @@
+# A vLLM server on this machine. Try it with:
+#
+#   artifish serve plan examples/deploy/serve.yaml              print the command
+#   artifish serve estimate examples/deploy/serve.yaml --gpu-memory-gib 24
+#   artifish serve run examples/deploy/serve.yaml               start it
+#   artifish serve check --recipe examples/deploy/serve.yaml --tools --wait 600
+#   artifish serve plan examples/deploy/serve.yaml --format systemd -o deploy/
+#
+# Relative paths are resolved from the directory you run the command in.
+
+model: Qwen/Qwen3-1.7B
+served_model_name: base
+
+# Keep the server on loopback and put a TLS proxy in front of it. Any other
+# address is refused unless VLLM_API_KEY is set.
+host: 127.0.0.1
+port: 8000
+
+# The largest prompt plus answer you need, not the largest the model allows:
+# every full-length request must fit in the KV cache left over by the weights.
+max_model_len: 16384
+
+prefix_caching: true
+reasoning_parser: qwen3
+
+# Turns tool calling on. Both sides are needed: the parser here, and 'tools' in
+# the requests. The parser must match the format the model writes, so run
+# 'artifish serve check --tools' after changing the model or an adapter.
+tool_call_parser: hermes
+
+# Adapters. The rank limit must be one vLLM accepts (1, 8, 16, 32, 64, 128, 256,
+# 320, 512) and at least the rank you train with.
+max_loras: 2
+max_lora_rank: 32
+# Needed by 'artifish adapter promote'. It lets every client that can reach the
+# server load adapters, so do not combine it with a public address.
+runtime_lora: true
+# Or load adapters at start-up:
+# lora_modules:
+#   soc: outputs/soc/adapter

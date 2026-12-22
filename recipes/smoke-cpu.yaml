@@ -1,0 +1,17 @@
+# Proves the whole path (data, masking, training, saving) on a CPU. It is not
+# meant to produce a useful adapter, and it is slow: use a dataset of a few dozen
+# examples, or point base_model at something smaller.
+extends: standard-lora.yaml
+output_dir: outputs/smoke-cpu
+eval_dataset: null
+
+lora:
+  rank: 4
+  alpha: 8
+
+training:
+  epochs: 1
+  batch_size: 1
+  grad_accum: 1
+  max_length: 512
+  gradient_checkpointing: false

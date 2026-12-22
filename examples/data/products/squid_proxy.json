@@ -1,0 +1,7 @@
+{
+  "name": "Squid",
+  "vendor_name": "The Squid project",
+  "streamNames": [
+    "squid_proxy"
+  ]
+}
