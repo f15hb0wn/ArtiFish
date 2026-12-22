@@ -15,6 +15,7 @@ from typing import Any
 
 from artifish.deps import require
 from artifish.errors import ConfigError
+from artifish.fsio import apply_default_modes
 from artifish.train.loading import load_base_config, load_base_model, load_tokenizer
 
 
@@ -48,6 +49,7 @@ def merge_adapter(
     load_tokenizer(adapter if _has_tokenizer(adapter) else base, token).save_pretrained(
         str(partial)
     )
+    apply_default_modes(partial)
     if output.exists():
         output.rmdir()
     partial.replace(output)

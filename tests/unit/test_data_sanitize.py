@@ -282,6 +282,95 @@ def test_one_name_in_two_roles_has_one_stand_in():
     assert out["TargetDomainName"].lower() == out["Computer"].split(".")[0]
 
 
+@pytest.mark.parametrize(
+    "record",
+    [
+        {"message": "logon on Computer=WS-FIN-07.corp.bank.test"},
+        {"workstation": "ws-fin-07.corp.bank.test."},
+        {"devname": "WS-FIN-07.corp.bank.test:514"},
+        {"message": "<86>Nov  4 02:11:09 ws-fin-07.corp.bank.test sshd[1]: x"},
+    ],
+)
+def test_full_names_in_fields_that_only_name_machines(record):
+    s = sanitizer()
+    other = {"text": "ws-fin-07 is ws-fin-07.corp.bank.test, root@ws-fin-07.corp.bank.test"}
+    result = s.sanitize([record, other])
+    assert "fin-07" not in json.dumps(result.rows).lower()
+    assert "bank" not in json.dumps(result.rows).lower()
+    assert result.leaks == []
+    short, full, mail = re.findall(r"[\w.@-]+\w", result.rows[1]["text"].replace(" is ", " "))
+    assert full.split(".")[0] == short
+    assert mail == f"root@{full}"
+    assert s.kept_domains(result.rows) == []
+
+
+@pytest.mark.parametrize("key", ["serverHostname", "clientHostname"])
+def test_public_sites_do_not_replace_ordinary_words(key):
+    rows = [
+        {key: "login.microsoftonline.test", "message": "GET https://login.microsoftonline.test/"},
+        {"message": "Failed login for x, update later.", "eventType": "login", "login": "no"},
+    ]
+    s = sanitizer()
+    assert s.sanitize(rows).rows == rows
+    assert s.kept_domains(rows) == ["microsoftonline.test"]
+
+
+def test_a_machine_named_like_an_ordinary_word():
+    rows = [
+        {"computer": "mercury.bank.test", "text": "mercury.bank.test up"},
+        {"text": "the planet Mercury"},
+    ]
+    s = sanitizer()
+    result = s.sanitize(rows)
+    assert "bank" not in json.dumps(result.rows)
+    assert result.rows[1] == rows[1]
+    assert result.leaks == []
+    assert s.kept_labels(result.rows) == ["mercury"]
+    assert s.kept_labels(result.rows[:1]) == []
+
+
+@pytest.mark.parametrize("user", ["syslog", "man", "backup", "login"])
+def test_accounts_that_every_system_has_are_kept(user):
+    record = {"userName": user, "text": f"session opened for {user}"}
+    assert sanitizer().clean(record) == record
+
+
+def test_generic_full_names_are_kept():
+    record = {"computer": "localhost.localdomain"}
+    assert sanitizer().clean(record) == record
+
+
+def test_domains_left_in_place_are_listed():
+    rows = [
+        {"host": "db1.corp.bank.test", "text": "x"},
+        {"hostname": "www.shop.test:443", "dhost": "gone.test", "shost": "a.known.test"},
+        {"computer": "ws1.eu.bank.test", "text": "dc1.eu.bank.test"},
+        {"hostname": "10.9.8.7", "host": "v1.2"},
+    ]
+    s = sanitizer(internal_domains=["known.test"])
+    result = s.sanitize(rows)
+    assert s.kept_domains(result.rows) == [
+        "corp.bank.test",
+        "eu.bank.test",
+        "gone.test",
+        "shop.test",
+    ]
+    assert s.kept_domains([{"text": "xcorp.bank.test"}]) == []
+
+
+def test_public_names_are_kept_unless_listed():
+    s = sanitizer(organisations=["Fortinet"])
+    s.keep(["The Cisco Project", "Fortinet"])
+    text = "Cisco project, Fortinet"
+    record = {"userName": "cisco", "company": "Fortinet", "host": "ci", "text": text}
+    out = s.clean(record)
+    assert out["userName"] == "cisco"
+    assert out["text"].startswith("Cisco project, ")
+    assert "Fortinet" not in out["text"]
+    assert "ci" not in out["host"]
+    assert s.kept_names == {"cisco"}
+
+
 def test_well_known_groups_keep_their_meaning():
     text = '{"TargetUserName": "Domain Admins"}'
     assert sanitizer().clean(text) == text
@@ -322,6 +411,38 @@ def test_values_that_touch_do_not_hide_each_other(text):
     out = s.clean(text).lower()
     for real in ("08:00:27", "52:54:00", "2a02", "acme", "corp.test", "81.2.69", "10.9.8.7"):
         assert real not in out
+
+
+@pytest.mark.parametrize(
+    ("text", "real"),
+    [
+        ("from c-73-12-44-9.hsd1.wa.isp.test[73.12.44.9]", "73-12-44-9"),
+        ("dhcp-10-20-1-44 (10.20.1.44)", "10-20-1-44"),
+        ("1-73-12-44-9.isp.test 73.12.44.9", "73-12-44-9"),
+        ("host_010_020_001_044 10.20.1.44", "010_020_001_044"),
+        ("9-44-12-73.static.isp.test [73.12.44.9]", "9-44-12-73"),
+    ],
+)
+def test_host_names_made_of_a_known_address(text, real):
+    s = sanitizer()
+    result = s.clean(text)
+    assert real not in result
+    assert s.find_leaks([result]) == []
+    leaks = [leak.kind for leak in s.find_leaks([real])]
+    assert leaks == ["ipv4"]
+
+
+def test_a_host_name_and_its_address_share_a_stand_in():
+    name, reverse, address = (
+        sanitizer().clean("c-73-12-44-9 r-9-44-12-73 73.12.44.9").replace("-", ".").split()
+    )
+    assert name == f"c.{address}"
+    assert reverse.split(".")[1:] == address.split(".")[::-1]
+
+
+def test_other_numbers_joined_by_dashes_are_kept():
+    text = "part 73-12-44-9, 10_20_1_44 and 2024-10-12-44 for 8.8.4.4"
+    assert sanitizer().clean(text).startswith("part 73-12-44-9, 10_20_1_44 and 2024-10-12-44 for ")
 
 
 def test_an_address_at_the_end_of_an_object_identifier_is_reported():
@@ -425,6 +546,7 @@ def test_message_keys_and_roles_are_untouched():
         '{"pin": 1, "password": 12345678}',
         '{"credentials": {"p": "correct horse"}}',
         "Authorization: Bearer abcdefghijklmnop",
+        'User ID=svc;Pwd=hunter2x! and login password="correct horse battery"',
     ],
 )
 def test_credentials_are_masked(text):
@@ -436,6 +558,78 @@ def test_credentials_are_masked(text):
     if text.startswith("{"):
         json.loads(out)
     assert s.find_leaks([out]) == []
+
+
+def test_tool_schemas_keep_their_secret_parameters():
+    schema = {
+        "type": "object",
+        "properties": {
+            "username": {"type": "string"},
+            "password": {"type": "string", "description": "new password for jdoe"},
+            "api_key": {"anyOf": [{"type": "string"}, {"type": "null"}]},
+            "token": {"$ref": "#/$defs/Token"},
+        },
+        "required": ["username", "password"],
+        "$defs": {"Token": {"type": "string", "minLength": 3}},
+    }
+    tools = [{"type": "function", "function": {"name": "reset_password", "parameters": schema}}]
+    row = {**chat("Tools:\n" + json.dumps(tools, indent=1)), "tools": tools}
+    s = sanitizer(usernames=["jdoe"])
+    result = s.sanitize([row])
+    (clean,) = result.rows
+    assert "jdoe" not in json.dumps(clean)
+    assert result.leaks == []
+    embedded = json.loads(clean["messages"][0]["content"].removeprefix("Tools:\n"))
+    for found in (clean["tools"], embedded):
+        parameters = found[0]["function"]["parameters"]
+        password = parameters["properties"].pop("password")
+        assert password["description"].startswith("new password for ")
+        expected = {**schema, "properties": dict(schema["properties"])}
+        del expected["properties"]["password"]
+        assert parameters == expected
+
+
+@pytest.mark.parametrize("embedded", [False, True])
+def test_real_secrets_near_schemas_are_masked(embedded):
+    value = {
+        "properties": {
+            "password": {"type": "string", "default": "correct horse", "examples": ["horse 1"]},
+            "secret": {"type": "string", "value": "correct horse"},
+            "token": "correct horse",
+            "note": {"password": {"type": "correct horse"}},
+        },
+        "arguments": {"password": {"type": "correct horse"}},
+    }
+    s = sanitizer()
+    out = s.clean(json.dumps(value) if embedded else value)
+    out = json.loads(out) if embedded else out
+    assert "horse" not in json.dumps(out)
+    assert out["properties"] == {
+        "password": {"type": "string", "default": MASK, "examples": [MASK]},
+        "secret": MASK,
+        "token": MASK,
+        "note": {"password": MASK},
+    }
+    assert s.find_leaks([out]) == []
+
+
+def test_code_about_passwords_survives():
+    tools = [{"name": "login", "parameters": {"properties": {"password": {"type": "string"}}}}]
+    rows = [
+        chat(f"You have these tools: {tools}", "password: { type: String, required: true }"),
+        chat("explain", 'pw = getpass.getpass("Password:").strip() or default'),
+        chat("q", 'cd $(dirname "$0"); PWD=$(pwd) ; export PWD\npwd = os.getcwd()'),
+    ]
+    result = sanitizer().sanitize(rows)
+    assert result.rows == rows
+    assert result.leaks == []
+
+
+def test_half_a_character_in_embedded_json_can_still_be_written():
+    s = sanitizer(usernames=["jdoe"])
+    out = s.clean('{"é": "é jdoe \\ud83d"}')
+    assert "jdoe" not in out
+    json.loads(out.encode("utf-8"))
 
 
 def test_flags_about_passwords_are_not_credentials():
@@ -491,3 +685,4 @@ def test_hostile_input_does_not_blow_up():
     s = sanitizer(internal_domains=["corp.test"], usernames=["jdoe"])
     for text in ("[" * 5000, "a." * 20000, "1:" * 20000, "a-" * 1000 + "@", '{"a":' * 3000):
         s.clean(text)
+        s.kept_domains([text])

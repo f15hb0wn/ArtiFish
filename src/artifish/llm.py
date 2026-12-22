@@ -26,6 +26,10 @@ Message = Mapping[str, Any]
 _RETRYABLE = frozenset({408, 409, 425, 429, 500, 502, 503, 504})
 _MAX_ERROR_CHARS = 400
 
+# vLLM answers HTTP 200 with whatever text it had when it drops a request, for
+# example because it is shutting down. That fragment is not the model's answer.
+_GAVE_UP = frozenset({"abort", "error"})
+
 
 @dataclass(frozen=True, slots=True)
 class ChatResult:
@@ -101,7 +105,7 @@ class ChatClient:
             names = self.models()
             if len(names) != 1:
                 raise EndpointError(
-                    f"{self.settings.base_url} serves {len(names)} models "
+                    f"{redact(self.settings.base_url)} serves {len(names)} models "
                     f"({', '.join(names) or 'none'}); set endpoint.model to choose one"
                 )
             self._model = names[0]
@@ -112,7 +116,9 @@ class ChatClient:
         payload = self._request("GET", "/models").json()
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, list):
-            raise EndpointError(f"{self.settings.base_url}/models returned an unexpected body")
+            raise EndpointError(
+                f"{redact(self.settings.base_url)}/models returned an unexpected body"
+            )
         return [str(m["id"]) for m in data if isinstance(m, dict) and "id" in m]
 
     def chat(self, messages: Sequence[Message], **options: Any) -> ChatResult:
@@ -128,6 +134,7 @@ class ChatClient:
             message = choice["message"]
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise EndpointError("the server returned a malformed completion") from exc
+        _refuse_fragment(choice.get("finish_reason"))
         inline, content = split_reasoning(message.get("content") or "")
         usage = payload.get("usage") or {}
         return ChatResult(
@@ -197,6 +204,7 @@ class ChatClient:
                 raise EndpointError("the stream ended before the server finished the answer")
             if tail := splitter.flush():
                 yield tail
+            _refuse_fragment(result.finish_reason)
         except httpx.HTTPError as exc:
             raise self._transport_error(exc) from exc
         finally:
@@ -240,7 +248,7 @@ class ChatClient:
         except ValueError:
             text = response.text
         return EndpointError(
-            f"{self.settings.base_url} returned HTTP {response.status_code}: "
+            f"{redact(self.settings.base_url)} returned HTTP {response.status_code}: "
             f"{redact(text)[:_MAX_ERROR_CHARS]}",
             status=response.status_code,
         )
@@ -256,6 +264,15 @@ def _reasoning_field(message: Mapping[str, Any]) -> str:
     # Servers disagree on the name: current vLLM uses "reasoning", older
     # releases and several hosted APIs use "reasoning_content".
     return str(message.get("reasoning") or message.get("reasoning_content") or "")
+
+
+def _refuse_fragment(finish_reason: str | None) -> None:
+    if finish_reason in _GAVE_UP:
+        raise EndpointError(
+            f"the server stopped before the answer was finished (finish reason {finish_reason!r}). "
+            "It may be restarting or may have been told to abort its requests; check its log and "
+            "try again"
+        )
 
 
 def _parse_event(data: str) -> dict[str, Any]:

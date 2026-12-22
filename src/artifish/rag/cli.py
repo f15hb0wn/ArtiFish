@@ -82,7 +82,7 @@ def _summarise(report: Report) -> None:
     for path, advice in report.unsupported.items():
         _note(f"unsupported: {path}: {advice}")
     for path in report.skipped_links:
-        _note(f"skipped: {path}: links outside the data directory")
+        _note(f"skipped: {path}: links are followed only to files inside the data directory")
     for path in report.empty:
         _note(f"empty: {path}: contains no text")
     for path in report.missing:

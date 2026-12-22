@@ -132,6 +132,7 @@ def sanitize(
     sanitizer = _sanitizer(internal_domain, protect, salt_file)
     result = sanitizer.sanitize(load_examples(source))
     _report_leaks(result.leaks)
+    _report_kept(sanitizer, result.rows)
     count = write_jsonl(output, result.rows)
     if as_json:
         _print_json(
@@ -344,12 +345,37 @@ def _report_leaks(leaks: list[Leak]) -> None:
         _note("add these longer words to --protect if they also identify someone")
 
 
+def _report_kept(sanitizer: Sanitizer, rows: list[Any]) -> None:
+    """Name what was left in place on purpose, so that the reader can disagree."""
+    if domains := sanitizer.kept_domains(rows):
+        _note(
+            f"host names under {_some(domains)} were kept; "
+            "if they are yours, add --internal-domain for each"
+        )
+    if labels := sanitizer.kept_labels(rows):
+        _note(
+            f"{_some(labels)}: kept as an ordinary word, although a machine has this name; "
+            "add it to --protect if it identifies someone"
+        )
+    if names := sorted(sanitizer.kept_names):
+        _note(
+            f"{_some(names)}: kept, because a product or vendor has the same name; "
+            "add it to --protect if it identifies someone"
+        )
+
+
+def _some(values: list[str]) -> str:
+    more = f" and {len(values) - _SHOWN} more" if len(values) > _SHOWN else ""
+    return ", ".join(values[:_SHOWN]) + more
+
+
 def _write_built(output: Path, result: BuildResult, sanitizer: Sanitizer, source: str) -> None:
     if not result.examples:
         raise DataError(
             f"{source}: no usable records; each needs a message and a stream or product"
         )
-    _report_leaks(sanitizer.find_leaks(result.examples))
+    _report_leaks(sanitizer.find_leaks(result.sources))
+    _report_kept(sanitizer, result.sources)
     _write(output, result.examples, f"built from {result.records} records")
 
 

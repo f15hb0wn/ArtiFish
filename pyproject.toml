@@ -32,6 +32,7 @@ dependencies = [
   "httpx>=0.28,<1",
   "typer>=0.15,<1",
   "rich>=13.9",
+  "markdown-it-py>=3,<5",
 ]
 
 [project.optional-dependencies]
@@ -110,8 +111,6 @@ markers = [
 line-length = 100
 target-version = "py311"
 src = ["src", "tests"]
-# The standalone 0.1 scripts are superseded by the package and kept as they were.
-extend-exclude = ["RAG", "chatbots", "dataset-creation", "fine-tuning"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "B", "UP", "S", "SIM", "PTH", "RUF", "C4", "PL"]
@@ -134,7 +133,7 @@ strict = true
 
 [[tool.mypy.overrides]]
 module = [
-  "torch.*", "transformers.*", "trl.*", "peft.*", "datasets.*", "accelerate.*", "unsloth.*",
+  "jinja2.*", "starlette.*", "torch.*", "transformers.*", "trl.*", "peft.*", "datasets.*", "accelerate.*", "unsloth.*",
   "bitsandbytes.*", "chromadb.*", "sentence_transformers.*", "cassandra.*", "gradio.*",
   "huggingface_hub.*", "pypdf.*", "docx.*", "pptx.*", "openpyxl.*", "pytesseract.*",
   "pypdfium2.*", "PIL.*",

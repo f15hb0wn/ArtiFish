@@ -28,12 +28,12 @@ import json
 import re
 import secrets
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Any, NamedTuple
 
-from artifish.data.schema import ROLES
+from artifish.data.schema import ROLES, is_encodable
 from artifish.errors import ConfigError
 from artifish.redact import MASK, is_secret_key, redact
 
@@ -55,10 +55,10 @@ _ORG_FIELDS = _words(
     "org orgname organization organisation organizationname organisationname company companyname "
     "customer customername tenant tenantname userdomain targetdomainname subjectdomainname"
 )
-_HOST_FIELDS = _words(
-    "host hostname clienthostname serverhostname computer computername workstation "
-    "workstationname devname devicename shost dhost srchost dsthost"
-)
+#: These can also hold a public web site, so a dotted value is only replaced
+#: when its domain is listed.
+_HOST_FIELDS = _words("host hostname shost dhost srchost dsthost clienthostname serverhostname")
+_MACHINE_FIELDS = _words("computer computername workstation workstationname devname devicename")
 
 #: Names shared by countless installations. They identify nobody, carry meaning
 #: ("root logged in") and as ordinary words would damage unrelated text. They
@@ -71,6 +71,8 @@ _GENERIC = _words(
     "oracle nginx apache sshd ssh sudo cron info support sales noreply no-reply postmaster "
     "webmaster hostmaster abuse security git true false yes no message example "
     "trace debug info notice warn warning error critical fatal alert "
+    # The accounts of every Unix system.
+    "bin sys sync games man lp news uucp list irc backup syslog messagebus login "
     # Usual variable names, since training data holds code such as f(user=name).
     "name value data key row item line field record event match result self str string text msg"
 ) | {
@@ -81,10 +83,24 @@ _GENERIC = _words(
     *("remote desktop users", "backup operators", "account operators", "server operators"),
 }
 
-#: Keys of a training example. Renaming one would break the example.
+#: Keys of a training example, of a log record and of a parser row that the
+#: code looks up. Renaming one would break the example.
 _STRUCTURE = _words(
     "messages role content meta family task source name tool_calls tool_call_id function "
-    "arguments type id"
+    "arguments type id message streamName Product Message Code Test"
+)
+
+# A parameter called "password" in a tool schema holds a definition, not a
+# password. Only the sample values inside it can be one.
+_SCHEMA_MAPS = ("properties", "$defs", "definitions")
+_SCHEMA_SAMPLES = ("default", "const", "example", "examples")
+_SCHEMA_KEYWORDS = _words(
+    "type description title default const example examples enum format pattern minLength maxLength "
+    "minimum maximum exclusiveMinimum exclusiveMaximum multipleOf items prefixItems minItems "
+    "maxItems uniqueItems contains properties required additionalProperties patternProperties "
+    "propertyNames minProperties maxProperties anyOf oneOf allOf not if then else $ref $defs $id "
+    "$schema $comment definitions nullable readOnly writeOnly deprecated contentEncoding "
+    "contentMediaType strict"
 )
 
 # --- patterns -------------------------------------------------------------------
@@ -102,6 +118,9 @@ _IPV4 = re.compile(
 _IPV4_ANYWHERE = re.compile(r"(?<!\d)(?=(\d{1,3}(?:\.\d{1,3}){3})(?!\d))")
 # Cloud hosts are commonly named after their address.
 _IPV4_DASHED = re.compile(r"(?:(?<=\bip-)|(?<=\bec2-))\d{1,3}(?:-\d{1,3}){3}(?!\d)", re.IGNORECASE)
+# Providers name hosts "c-73-12-44-9" and, in reverse, "9-44-12-73". Dates and
+# versions look the same, so these only count when the address is known.
+_IPV4_JOINED = re.compile(r"(?<!\d)(?=(\d{1,3}([-_])\d{1,3}(?:\2\d{1,3}){2})(?!\d))")
 _IPV6_RUN = re.compile(_START + r"(?:[0-9A-Fa-f]{0,4}:){2,10}[0-9A-Fa-f]{0,4}")
 _IPV6_END = re.compile(r"(?![0-9A-Za-z])(?!\.\d+\.\d)")
 _MAC_RUN = re.compile(
@@ -127,9 +146,14 @@ _HEADER_HOST = re.compile(
     re.MULTILINE,
 )
 _MACHINE_ACCOUNT = re.compile(r"[A-Za-z0-9-]{2,15}\$")
+_FULL_HOST = re.compile(r"((?:[\w-]{1,63}\.)+[A-Za-z][\w-]{0,62})\.?(?::\d{1,5})?", re.ASCII)
+#: Far more than real names have; bounds the work on hostile text.
+_MAX_LABELS = 32
+_DOTTED = re.compile(r"[\w-]+(?:\.[\w-]+)+", re.ASCII)
 _TOKEN = re.compile(r"[^\W_]+")
 _JSON_STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 _JSON_COLON = re.compile(r"\s*:\s*")
+_JSON_BRACKET = re.compile(r"[\[\]{}]")
 _JSON_START = re.compile(r"\{|\[(?=\s*[\"\[{])")
 
 # --- address classes --------------------------------------------------------------
@@ -232,6 +256,15 @@ class Sanitizer:
         self._by_token: dict[str, list[_Name]] = {}
         #: Per kind, every real value met. Stand-ins are never taken from here.
         self._real: dict[str, set[str]] = {}
+        #: Machines known by their full name, with the domain each belongs to.
+        self._machines: dict[str, str] = {}
+        #: First parts of such names that look like an ordinary word.
+        self._word_labels: set[str] = set()
+        #: Domains seen in host fields that nobody listed as internal.
+        self._unlisted: set[str] = set()
+        self._public: list[str] = []
+        #: Public names that also occurred as an account, a host or an organisation.
+        self.kept_names: set[str] = set()
         self._fakes: dict[tuple[str, str], str] = {}
         self._used: set[str] = set()
         self._replaced: Counter[str] = Counter()
@@ -256,6 +289,14 @@ class Sanitizer:
         replaced = {kind: count for kind, count in sorted(self._replaced.items()) if count}
         return SanitizeResult(cleaned, self.find_leaks(cleaned), replaced)
 
+    def keep(self, names: Iterable[str]) -> None:
+        """Leave these public names alone, such as those of products and vendors.
+
+        Attackers try accounts like "cisco", and replacing that word would also
+        rename the product. Names the caller asked to protect are still replaced.
+        """
+        self._public += [f" {_canonical(name)} " for name in names]
+
     # --- learning -----------------------------------------------------------------
 
     def learn(self, value: Any) -> None:
@@ -278,7 +319,7 @@ class Sanitizer:
                     self._protect_unless_generic("host", label)
             for _, host in _HEADER_HOST.findall(text):
                 if not _is_address(host) and not self._parent(host):
-                    self._protect_unless_generic("host", host)
+                    self._protect_machine(host)
 
     def _learn_field(self, path: str, value: str) -> None:
         """Protect ``value`` if its key says it is a name.
@@ -297,9 +338,40 @@ class Sanitizer:
             self._protect_unless_generic("org", domain)
         elif keys & _ORG_FIELDS:
             self._protect_unless_generic("org", value)
+        elif keys & _MACHINE_FIELDS:
+            self._protect_machine(value)
         elif (keys & _HOST_FIELDS and "." not in value) or _MACHINE_ACCOUNT.fullmatch(value):
-            # A dotted name may be a public web site; internal ones match a domain.
             self._protect_unless_generic("host", value)
+        elif keys & _HOST_FIELDS and (full := _FULL_HOST.fullmatch(value)):
+            self._note_unlisted(full[1])
+
+    def _protect_machine(self, value: str) -> None:
+        """Protect a machine by its full name and by the first part of it.
+
+        The first part of "mercury.corp.example" could be any word of the
+        corpus, so it is only replaced elsewhere if it looks like a name.
+        """
+        full = _FULL_HOST.fullmatch(value)
+        if full is None:
+            self._protect_unless_generic("host", value)
+            return
+        host = full[1].lower()
+        label, _, parent = host.partition(".")
+        if self._parent(host) or all(part in _GENERIC for part in host.split(".")):
+            return
+        self._machines[host] = parent
+        self._protect("host", host)
+        if re.search(r"[\d_-]", label):
+            self._protect_unless_generic("host", label)
+        elif label not in _GENERIC:
+            self._word_labels.add(label)
+        self._note_unlisted(host)
+
+    def _note_unlisted(self, host: str) -> None:
+        host = host.lower()
+        if not self._parent(host):
+            parent = host.partition(".")[2]
+            self._unlisted.add(parent if "." in parent else host)
 
     def _learn_addresses(self, text: str) -> None:
         for _, _, mac in _mac_matches(text):
@@ -321,14 +393,21 @@ class Sanitizer:
         value = _strip_edges(value)
         if len(value) < 2 or value.lower() in _GENERIC:
             return
+        if _canonical(value) not in self._names and self._is_public(value):
+            self.kept_names.add(value.lower())
+            return
         if value.isdigit() and len(value) < 5:
             return  # a numeric uid would also match ports, sizes and counts
         self._protect(kind, value)
 
+    def _is_public(self, value: str) -> bool:
+        words = f" {_canonical(value)} "
+        return any(words in name for name in self._public)
+
     def _protect(self, kind: str, value: str) -> None:
         value = _strip_edges(value)
-        words = _TOKEN.findall(value.lower())
-        canonical = " ".join(words)
+        canonical = _canonical(value)
+        words = canonical.split()
         # "Acme Corp", "ACME-CORP" and "acmecorp" are one organisation.
         loose = kind == "org" or " " in value
         body = r"[\W_]{0,3}".join(map(re.escape, words)) if loose else re.escape(value.lower())
@@ -353,23 +432,24 @@ class Sanitizer:
         self.learn(value)
         return self._clean(value)
 
-    def _clean(self, value: Any) -> Any:
+    def _clean(self, value: Any, path: tuple[str | None, ...] = ()) -> Any:
+        """``path`` holds the keys that lead to ``value``, with None for a list."""
         if isinstance(value, dict):
             return {
-                k if k in _STRUCTURE else self._clean_text(str(k)): self._clean_member(k, v)
+                k if k in _STRUCTURE else self._clean_text(str(k)): self._clean_member(k, v, path)
                 for k, v in value.items()
             }
         if isinstance(value, list):
-            return [self._clean(v) for v in value]
+            return [self._clean(v, (*path, None)) for v in value]
         return self._clean_text(value) if isinstance(value, str) else value
 
-    def _clean_member(self, key: Any, value: Any) -> Any:
+    def _clean_member(self, key: Any, value: Any, path: tuple[str | None, ...]) -> Any:
         if _is_role(key, value):
             return value
-        if _is_secret(str(key), value):
+        if _is_credential(path, str(key), value):
             self._replaced["credential"] += 1
-            return MASK
-        return self._clean(value)
+            return _masked(value, path)
+        return self._clean(value, (*path, str(key)))
 
     def _clean_text(self, text: str) -> str:
         return "".join(
@@ -385,22 +465,32 @@ class Sanitizer:
         """
         out = []
         position = 0
+        path: list[str | None] = []  # the key of every object and list that is open
+        key = None
         while match := _JSON_STRING.search(text, position):
             out.append(text[position : match.start()])
+            for bracket in _JSON_BRACKET.findall(out[-1]):
+                if bracket in "[{":
+                    path.append(None if bracket == "[" else key)
+                    key = None
+                else:
+                    path.pop()
             literal, position = match[0], match.end()
             decoded = json.loads(literal)
             cleaned = self._clean_text(decoded)
             out.append(literal if cleaned == decoded else _encode_like(literal, cleaned))
             colon = _JSON_COLON.match(text, position)
             if colon is None:
+                key = None
                 continue
             out.append(colon[0])  # so this string was a key
             position = colon.end()
-            if _names_secret(decoded):
+            key = decoded
+            if _names_secret(key) or key in _SCHEMA_SAMPLES:
                 value, end = _DECODER.raw_decode(text, position)
-                if _is_secret(decoded, value):
+                if _is_credential(path, key, value):
                     self._replaced["credential"] += 1
-                    out.append(json.dumps(MASK))
+                    out.append(json.dumps(_masked(value, path)))
                     position = end
         return "".join(out) + text[position:]
 
@@ -434,14 +524,29 @@ class Sanitizer:
                 yield _Span(*match.span(), self._mac(match[0]))
         for start, end, v4, joint in _ipv4_matches(text):
             yield _Span(start, end, self._ipv4(v4).replace(".", joint))
+        for start, end, v4, joint, step in self._joined_ipv4(text):
+            yield _Span(start, end, joint.join(self._ipv4(v4).split(".")[::step]))
         for start, end, v6 in _ipv6_matches(text):
             yield _Span(start, end, self._ipv6(v6), first=True)
         for match in self._host_matches(text):
             yield _Span(*match.span(), _match_case(match[0], self._domain(match[0])))
         for start, end, name in self._name_matches(text):
-            fake = self._name(name.kind, name.canonical)
             found = text[start:end]
+            if found.lower() in self._machines:
+                fake = self._domain(found)
+            else:
+                fake = self._name(name.kind, name.canonical)
             yield _Span(start, end, _match_case(found, fake), first=" " in found)
+
+    def _joined_ipv4(self, text: str) -> Iterator[tuple[int, int, ipaddress.IPv4Address, str, int]]:
+        """Known addresses inside host names; the step is -1 if written in reverse."""
+        for match in _IPV4_JOINED.finditer(text):
+            octets = [int(octet) for octet in match[1].split(match[2])]
+            for step in (1, -1) if max(octets) < 256 else ():
+                address = ipaddress.IPv4Address(bytes(octets[::step]))
+                if self._is_real("ipv4", str(address)):
+                    yield *match.span(1), address, match[2], step
+                    break
 
     def _name_matches(self, text: str) -> Iterator[tuple[int, int, _Name]]:
         for token in _TOKEN.finditer(text):
@@ -481,11 +586,11 @@ class Sanitizer:
         return fake
 
     def _name(self, kind: str, value: str) -> str:
-        canonical = " ".join(_TOKEN.findall(value.lower())) or value
+        canonical = _canonical(value) or value
         known = self._names.get(canonical)
         if known:
             kind = known.kind
-        elif value.lower() in _GENERIC:
+        elif value.lower() in _GENERIC or self._is_public(value):
             return value.lower()
         if ("name", canonical) not in self._fakes:
             self._replaced[kind] += 1
@@ -496,7 +601,7 @@ class Sanitizer:
     def _domain(self, host: str) -> str:
         """The stand-in for a host or domain, label by label below the domain."""
         host = host.lower()
-        base = self._parent(host) or host
+        base = self._parent(host) or self._machines.get(host) or host
         labels = [label for label in host[: -len(base)].split(".") if label]
         fakes = [w if w.startswith("_") else self._name("host", w) for w in labels]
         if ("domain", base) not in self._fakes:
@@ -590,6 +695,22 @@ class Sanitizer:
         found = {leak for leak in leaks if leak.exact or replace(leak, exact=True) not in leaks}
         return sorted(found, key=lambda leak: (not leak.exact, leak.row, leak.kind, leak.hint))
 
+    def kept_domains(self, rows: Iterable[Any]) -> list[str]:
+        """Domains from host fields that are still in ``rows``, as nobody listed them."""
+        found: set[str] = set()
+        for row in rows:
+            for _, text in _texts(row):
+                for match in _DOTTED.finditer(text.lower()):
+                    labels = match[0].split(".")[-_MAX_LABELS:]
+                    ends = {".".join(labels[i:]) for i in range(len(labels))}
+                    found |= ends & self._unlisted
+        return sorted(found)
+
+    def kept_labels(self, rows: Iterable[Any]) -> list[str]:
+        """Words in ``rows`` that are also the first part of a machine's full name."""
+        words = {w for row in rows for _, text in _texts(row) for w in _TOKEN.findall(text.lower())}
+        return sorted((self._word_labels & words) - self._names.keys())
+
     def _exact_leaks(self, text: str) -> Iterator[tuple[str, str]]:
         for start, end, name in self._name_matches(text):
             yield name.kind, text[start:end]
@@ -607,6 +728,8 @@ class Sanitizer:
         for _, _, v4, _ in _ipv4_matches(text):
             if self._is_real("ipv4", str(v4)):
                 yield "ipv4", str(v4)
+        for start, end, *_ in self._joined_ipv4(text):
+            yield "ipv4", text[start:end]
         for _, _, v6 in _ipv6_matches(text):
             if self._is_real("ipv6", str(v6)):
                 yield "ipv6", str(v6)
@@ -707,8 +830,40 @@ def _is_secret(key: str, value: Any) -> bool:
     return value not in (None, "") and not isinstance(value, bool) and _names_secret(key)
 
 
+def _is_credential(path: Sequence[str | None], key: str, value: Any) -> bool:
+    """Like :func:`_is_secret`, for a member of the object that ``path`` leads to."""
+    if path and path[-1] in _SCHEMA_MAPS and _is_schema(value):
+        return False
+    if key in _SCHEMA_SAMPLES and _in_secret_schema(path):
+        return _is_secret(str(path[-1]), value)
+    return _is_secret(key, value)
+
+
+def _in_secret_schema(path: Sequence[str | None]) -> bool:
+    return len(path) > 1 and path[-2] in _SCHEMA_MAPS and _names_secret(str(path[-1]))
+
+
+def _is_schema(value: Any) -> bool:
+    if isinstance(value, _JsonObject):
+        value = dict(value)
+    return isinstance(value, dict) and all(
+        k in _SCHEMA_KEYWORDS or str(k).startswith("x-") for k in value
+    )
+
+
+def _masked(value: Any, path: Sequence[str | None]) -> Any:
+    # "examples" has to stay a list for the schema to be valid.
+    is_list = isinstance(value, list) and not isinstance(value, _JsonObject)
+    return [MASK] if is_list and _in_secret_schema(path) else MASK
+
+
 def _encode_like(literal: str, text: str) -> str:
-    return json.dumps(text, ensure_ascii=literal.isascii())
+    # Half of a surrogate pair can only be written as an escape.
+    return json.dumps(text, ensure_ascii=literal.isascii() or not is_encodable(text))
+
+
+def _canonical(name: str) -> str:
+    return " ".join(_TOKEN.findall(name.lower()))
 
 
 def _strip_edges(value: str) -> str:

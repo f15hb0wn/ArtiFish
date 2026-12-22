@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -13,7 +13,7 @@ from typing import Any
 from artifish import __version__
 from artifish.errors import ArtifishError, ConfigError
 from artifish.eval.checks import run_checks
-from artifish.eval.judge import Judge, JudgeError, refuse_self_judging
+from artifish.eval.judge import Judge, JudgeError, refuse_self_judging, same_server
 from artifish.eval.prompts import EvalPrompt
 from artifish.eval.results import (
     ANSWERS,
@@ -68,6 +68,7 @@ def run_eval(
     concurrency: int = 8,
     judge: Judge | None = None,
     allow_self_judge: bool = False,
+    allow_url_change: bool = False,
     prompts_file: str = "",
     adapter_sha256: str | None = None,
     progress: Progress | None = None,
@@ -90,11 +91,12 @@ def run_eval(
         artifish_version=__version__,
         started_at=_now(),
     )
-    _claim(out, manifest)
+    _claim(out, manifest, allow_url_change=allow_url_change)
     answer_log, score_log = JsonlLog(out / ANSWERS), JsonlLog(out / SCORES)
     try:
         runner = _Runner(client, judge, settings, answer_log, score_log)
-        runner.run(_plan(prompts, samples, out), concurrency, progress)
+        tasks = _plan(prompts, samples, out)
+        runner.run(tasks, concurrency, progress)
     finally:
         answer_log.close()
         score_log.close()
@@ -110,7 +112,8 @@ def run_eval(
     )
     write_json(out / MANIFEST, manifest.model_dump(mode="json"))
     _warn_if_truncated(result)
-    return load_run(out)
+    asked = sum(task.answer is None for task in tasks)
+    return replace(load_run(out), reused=len(prompts) * samples - asked)
 
 
 class _Runner:
@@ -262,11 +265,18 @@ def _identity(judge: Judge) -> JudgeIdentity:
     )
 
 
-def _claim(out: Path, manifest: RunManifest) -> None:
+def _claim(out: Path, manifest: RunManifest, *, allow_url_change: bool) -> None:
     """Create or reopen the run directory; refuses to mix two different runs."""
     old = load_manifest(out)
     if old is not None:
         check_resumable(old, manifest, out)
+        # Another server can serve another model under the same name.
+        if not allow_url_change and not same_server(old.base_url, manifest.base_url):
+            raise ConfigError(
+                f"{out} already holds a run with a different base_url ({old.base_url}, now "
+                f"{manifest.base_url}). If the same model has only moved, pass --allow-url-change; "
+                "otherwise use another output directory"
+            )
         manifest.started_at = old.started_at
     elif (out / SCORES).exists() or (out / ANSWERS).exists():
         raise ConfigError(f"{out} has results but no {MANIFEST}; use another output directory")

@@ -105,6 +105,7 @@ class ScoredRun:
     path: Path
     manifest: RunManifest
     rows: list[ScoreRow]
+    reused: int = 0  # answers that an earlier invocation had already collected
     _scored: dict[str, list[ScoreRow]] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:

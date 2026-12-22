@@ -5,13 +5,15 @@ from __future__ import annotations
 import os
 
 import pytest
+from typer.testing import CliRunner
 
 from artifish.errors import ConfigError, EndpointError
+from artifish.rag import cli as rag_cli
 from artifish.rag import extract as extract_module
 from artifish.rag import ingest as ingest_module
 from artifish.rag.embed import HashingEmbedder
 from artifish.rag.extract import Document
-from artifish.rag.ingest import Manifest, ingest
+from artifish.rag.ingest import Manifest, Report, ingest, scan_files
 from artifish.rag.store import IndexSpec, MemoryStore
 
 
@@ -187,10 +189,42 @@ def test_links_out_of_the_directory_are_skipped(corpus, tmp_path):
     corpus.write("a.txt", "alpha")
     (corpus.dir / "link.txt").symlink_to(secret)
     (corpus.dir / "inside.txt").symlink_to(corpus.dir / "a.txt")
-    (corpus.dir / "up").symlink_to(tmp_path)
     report = corpus.run()
     assert report.skipped_links == ["link.txt"]
     assert report.added == ["a.txt", "inside.txt"]
+
+
+def test_linked_folders_and_broken_links_are_reported(corpus, tmp_path):
+    outside = tmp_path / "runbooks"
+    outside.mkdir()
+    (outside / "vpn.md").write_text("gamma")
+    corpus.write("real/a.txt", "alpha")
+    (corpus.dir / "real/linked").symlink_to(outside)
+    (corpus.dir / "again").symlink_to(corpus.dir / "real")
+    (corpus.dir / "loop").symlink_to(corpus.dir)
+    (corpus.dir / ".hidden").symlink_to(outside)
+    for name in ("broken.txt", "unmounted", "v1.2", "old.doc", ".gone"):
+        (corpus.dir / name).symlink_to(tmp_path / "missing")
+    (corpus.dir / "itself").symlink_to("itself")
+    corpus.write("real/tool.bin", "x")
+    (corpus.dir / "tool").symlink_to(corpus.dir / "real/tool.bin")
+    report = corpus.run()
+    assert report.skipped_links == [
+        "again", "broken.txt", "itself", "loop", "old.doc", "real/linked", "unmounted", "v1.2",
+    ]  # fmt: skip
+    assert report.unsupported == {}
+    assert report.added == ["real/a.txt"]
+
+
+def test_skipped_links_are_named_on_the_command_line(tmp_path, monkeypatch):
+    data = tmp_path / "docs"
+    data.mkdir()
+    (data / "a.txt").write_text("alpha")
+    (data / "linked").symlink_to(tmp_path)
+    report = Report(added=["a.txt"], skipped_links=scan_files(data).skipped_links)
+    monkeypatch.setattr(rag_cli, "run_ingest", lambda *args, **kwargs: report)
+    result = CliRunner().invoke(rag_cli.app, ["ingest"])
+    assert "skipped: linked: " in result.output
 
 
 def test_unsupported_hidden_and_lock_files(corpus):

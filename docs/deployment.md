@@ -15,7 +15,8 @@ Transformers:
 | `/opt/artifish` | `artifish` |
 
 Start from [`examples/deploy/serve.yaml`](../examples/deploy/serve.yaml). Options on the command line
-override it.
+override it. Run the `artifish` commands below from `/opt/artifish`; only `serve run` needs to find
+`vllm` on `PATH`.
 
 ## Size it first
 
@@ -29,14 +30,20 @@ KV cache, not the weights. Lower `max_model_len` to what you really use before b
 ## Run it
 
 ```bash
-artifish serve run serve.yaml                                  # in the foreground
-artifish serve plan serve.yaml --format systemd -o deploy/     # a hardened unit
-artifish serve plan serve.yaml --format compose -o deploy/     # Docker Compose
+PATH="$PATH:/opt/vllm/bin" artifish serve run serve.yaml             # in the foreground
+artifish serve plan serve.yaml --format systemd -o deploy/systemd   # a hardened unit
+artifish serve plan serve.yaml --format compose -o deploy/compose   # Docker Compose
 ```
 
 Each format comes with `vllm.env.example` for the API key and the Hugging Face token. Secrets are
 never written into the unit or compose file. A server on any address other than loopback refuses to
 start without `VLLM_API_KEY`; clients send the same key as `endpoint.api_key`.
+
+- **systemd:** the `vllm` user must be able to read the model and adapter files. If loading fails with
+  a permission error, run `chmod -R a+rX` on their directory. After five failed starts within three
+  hours the unit stops trying; fix the cause, then run `systemctl reset-failed artifish-vllm`.
+- **Compose:** the container drops every capability except `DAC_READ_SEARCH`, which lets it read
+  adapter files that only you can read.
 
 ## Check it
 
@@ -48,8 +55,8 @@ artifish serve check --recipe serve.yaml --wait 600
 artifish serve check --recipe serve.yaml --tools
 ```
 
-`--tools` makes a **streamed** tool call. Test tool calling that way: a mismatched parser can look
-healthy without streaming while every streamed call arrives empty.
+`--tools` makes a **streamed** tool call. vLLM parses streamed and complete answers with different code,
+so test the one your clients use.
 
 In your own monitoring, use two separate signals. If the process is dead, restart it. If it is alive
 but not ready, only take it out of rotation: a restart does not help when the cause is elsewhere, and
@@ -76,7 +83,13 @@ Keep the base model and the adapters separate. Rolling back is then a change of 
 redeployment.
 
 1. Start the server with the candidate loaded: `--lora soc=outputs/soc/adapter`.
-2. Evaluate the current model and the candidate on the same prompts, then run `artifish eval gate`.
+2. Evaluate the current model and the candidate on the same prompts, then compare them. `--adapter`
+   records which files were evaluated; without it the promotion is refused.
+   ```bash
+   artifish eval run prompts.jsonl --model base --out runs/base
+   artifish eval run prompts.jsonl --model soc --adapter outputs/soc/adapter --out runs/soc
+   artifish eval gate runs/base runs/soc --out runs/gate.json
+   ```
 3. Promote it. The adapter must be the one that was evaluated, file for file.
    ```bash
    artifish adapter promote outputs/soc/adapter --name soc --gate-report runs/gate.json

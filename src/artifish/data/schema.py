@@ -8,13 +8,14 @@ curve that a tenth of the dataset had no answer to learn from.
 from __future__ import annotations
 
 import csv
+import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 from artifish.errors import DataError
-from artifish.fsio import read_jsonl
+from artifish.fsio import read_jsonl, utf8_required
 
 Example = dict[str, Any]
 
@@ -58,7 +59,16 @@ def validate_example(row: Any) -> list[str]:
     shape = [p for i, message in enumerate(messages) for p in _check_message(i, message)]
     if shape:
         return problems + shape  # the order checks below rely on well-formed turns
-    return problems + _check_order(messages)
+    # Half of a surrogate pair passes as text but cannot be written to a file.
+    if not is_encodable(json.dumps(row, ensure_ascii=False, default=str)):
+        problems.append("a value has an unpaired surrogate and is not valid Unicode")
+    return problems + _check_tools(row.get("tools")) + _check_order(messages)
+
+
+def _check_tools(tools: Any) -> list[str]:
+    if tools is None or (isinstance(tools, list) and all(isinstance(t, dict) for t in tools)):
+        return []
+    return ["'tools' must be a list of tool definitions, each an object"]
 
 
 def _check_meta(meta: Any) -> list[str]:
@@ -93,12 +103,12 @@ def _check_message(index: int, message: Any) -> list[str]:
         problems.append(f"{where}: content must be a string")
     elif not content.strip() and not calls:
         problems.append(f"{where}: {role} content is empty")
-    elif not _encodable(content):
+    elif not is_encodable(content):
         problems.append(f"{where}: content has an unpaired surrogate and is not valid Unicode")
     return problems
 
 
-def _encodable(text: str) -> bool:
+def is_encodable(text: str) -> bool:
     try:
         text.encode("utf-8")
     except UnicodeEncodeError:
@@ -176,13 +186,10 @@ def read_examples(
 ) -> Iterator[Example]:
     """Yield rows without checking them. The last two arguments apply to CSV only."""
     path = Path(path)
-    try:
-        if path.suffix.lower() == ".csv":
-            yield from _read_csv(path, family=family, backslash_escapes=backslash_escapes)
-        else:
-            yield from read_jsonl(path)
-    except UnicodeDecodeError as exc:
-        raise DataError(f"{path}: not UTF-8 text ({exc.reason})") from None
+    if path.suffix.lower() == ".csv":
+        yield from _read_csv(path, family=family, backslash_escapes=backslash_escapes)
+    else:
+        yield from read_jsonl(path)
 
 
 def _read_csv(path: Path, *, family: str | None, backslash_escapes: bool) -> Iterator[Example]:
@@ -209,7 +216,7 @@ def read_csv_rows(
     dialect: dict[str, Any] = (
         {"escapechar": "\\", "quoting": csv.QUOTE_NONE} if backslash_escapes else {"strict": True}
     )
-    with path.open(encoding="utf-8-sig", newline="") as handle:
+    with utf8_required(path), path.open(encoding="utf-8-sig", newline="") as handle:
         reader = csv.DictReader(handle, **dialect)
         try:
             missing = [c for c in required if c not in (reader.fieldnames or [])]

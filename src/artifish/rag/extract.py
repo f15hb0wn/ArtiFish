@@ -408,6 +408,9 @@ def _xlsx(path: Path) -> Document:
         book = openpyxl.load_workbook(handle, read_only=True, data_only=True)
         try:
             for sheet in book.worksheets:
+                # Some programs record a size of one cell whatever the sheet
+                # holds, and reading would stop there.
+                sheet.reset_dimensions()
                 lines = "\n".join(_table_lines(sheet.iter_rows(values_only=True)))
                 if lines:
                     parts += [f"## {sheet.title}", lines]

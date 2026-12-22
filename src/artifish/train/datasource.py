@@ -70,10 +70,30 @@ def _from_hub(spec: str, token: str | None) -> list[Example]:
 
 def _convert(row: dict[str, Any], family: str) -> Example:
     if row.get("messages") is not None:
-        # Arrow gives every message the union of all keys, padded with None.
         messages = [
-            {k: v for k, v in m.items() if v is not None or k == "content"} for m in row["messages"]
+            {k: _without_padding(v) for k, v in m.items() if v is not None or k == "content"}
+            for m in row["messages"]
         ]
-        return {"messages": messages, "meta": {"family": family}}
+        example: Example = {"messages": messages, "meta": {"family": family}}
+        if tools := _tools(row.get("tools")):
+            example["tools"] = tools
+        return example
     values = [row.get(column) or "" for column in _COLUMNS]
     return from_instruction(*(str(v) for v in values), family=family)
+
+
+def _tools(value: Any) -> Any:
+    """The tool definitions, which many datasets store as JSON text."""
+    if not isinstance(value, str):
+        return _without_padding(value)
+    try:
+        return json.loads(value) if value.strip() else None
+    except ValueError:
+        return value  # reported with its row number by the example check
+
+
+def _without_padding(value: Any) -> Any:
+    """Arrow gives every object in a column the union of all keys, padded with None."""
+    if isinstance(value, dict):
+        return {k: _without_padding(v) for k, v in value.items() if v is not None}
+    return [_without_padding(v) for v in value] if isinstance(value, list) else value

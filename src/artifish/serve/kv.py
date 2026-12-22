@@ -18,8 +18,12 @@ from artifish.errors import ConfigError
 
 GIB = 1024**3
 
-# float32 checkpoints are served in 16 bit, so their cache is 16 bit too.
+# float32 checkpoints are served in 16 bit unless the server is told otherwise,
+# so their cache is 16 bit too.
 _DTYPE_BYTES = {"bfloat16": 2, "float16": 2, "float32": 2, "auto": 2}
+
+# Bytes per value in the weight files that change size when vLLM loads them.
+_STORED_BYTES = {"F32": 4, "BF16": 2, "F16": 2}
 
 # Runtime, activations and compiled graphs. Real values vary with the model and
 # batch settings; it is deliberately not presented as a measurement.
@@ -35,6 +39,19 @@ _RECURRENT_KEYS = (
     "layers_block_type",
     "block_types",
     "rwkv_hidden_size",
+    "ssm_state_size",
+    "hybrid_override_pattern",
+    "linear_num_key_heads",
+    "layer_group_size",
+)
+
+# The same number under the names that different model families gave it.
+_KV_HEAD_KEYS = (
+    "num_key_value_heads",
+    "num_kv_heads",
+    "n_head_kv",
+    "multi_query_group_num",
+    "num_attention_groups",
 )
 
 
@@ -92,15 +109,40 @@ def hf_cache_dir() -> Path:
     return Path(home).expanduser() / "hub"
 
 
-def weights_gib(model: str) -> float | None:
-    """Size of the weight files on disk, which is what they occupy when loaded as stored."""
+def weights_gib(model: str, *, full_precision: bool = False) -> float | None:
+    """What the local weight files occupy once vLLM has loaded them.
+
+    ``full_precision`` is for a server that was told to use float32.
+    """
     folder = model_folder(model)
     if folder is None:
         return None
     # Some repositories ship the same weights again in a second layout.
     files = list(folder.glob("model*.safetensors")) or list(folder.glob("*.safetensors"))
-    size = sum(file.stat().st_size for file in files)
+    size = sum(_loaded_bytes(file, 4 if full_precision else 2) for file in files)
     return size / GIB if size else None
+
+
+def _loaded_bytes(file: Path, width: int) -> float:
+    """File size with floating-point tensors at ``width`` bytes per value.
+
+    vLLM loads float32 in 16 bit by default, and widens 16 bit to float32 on
+    request. The header is read instead of the dtype in config.json, which can be missing
+    or differ from what the file holds.
+    """
+    size = file.stat().st_size
+    try:
+        with file.open("rb") as handle:
+            length = int.from_bytes(handle.read(8), "little")
+            header = json.loads(handle.read(length)) if length < size else {}
+        growth = 0.0
+        for tensor in header.values():
+            if stored := _STORED_BYTES.get(tensor.get("dtype")):
+                start, end = tensor["data_offsets"]
+                growth += (end - start) * (width / stored - 1)
+        return size + growth
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return size
 
 
 def context_limit(config: dict[str, Any]) -> int | None:
@@ -109,7 +151,9 @@ def context_limit(config: dict[str, Any]) -> int | None:
     return limit if isinstance(limit, int) and limit > 0 else None
 
 
-def estimate(config: dict[str, Any], max_model_len: int | None = None) -> KVEstimate:
+def estimate(
+    config: dict[str, Any], max_model_len: int | None = None, *, full_precision: bool = False
+) -> KVEstimate:
     """Per-request KV cache for a model with ordinary full attention."""
     text = _text_config(config)
     length = max_model_len or context_limit(config)
@@ -119,17 +163,27 @@ def estimate(config: dict[str, Any], max_model_len: int | None = None) -> KVEsti
         return KVEstimate(unsupported=reason)
     layers = text.get("num_hidden_layers")
     heads = text.get("num_attention_heads")
-    kv_heads = text.get("num_key_value_heads") or heads
+    kv_heads = _kv_heads(text)
     hidden = text.get("hidden_size")
     head_dim = text.get("head_dim") or (hidden // heads if hidden and heads else None)
     if not (layers and kv_heads and head_dim):
         return KVEstimate(unsupported="config.json lacks the layer or attention head counts")
     dtype = str(text.get("dtype") or text.get("torch_dtype") or config.get("dtype") or "auto")
-    width = _DTYPE_BYTES.get(dtype.removeprefix("torch."))
+    width = 4 if full_precision else _DTYPE_BYTES.get(dtype.removeprefix("torch."))
     if width is None:
         return KVEstimate(unsupported=f"unknown dtype {dtype}")
     # One key and one value vector per KV head and layer.
     return KVEstimate(2 * layers * kv_heads * head_dim * width, length)
+
+
+def _kv_heads(text: dict[str, Any]) -> int | None:
+    # Original Falcon models share one KV head, whatever num_kv_heads says. It is
+    # that family's default, which a saved config leaves out.
+    multi_query = text.get("multi_query", text.get("model_type") == "falcon")
+    if multi_query and not text.get("new_decoder_architecture"):
+        return 1
+    named = (text.get(key) for key in _KV_HEAD_KEYS)
+    return next(filter(None, named), text.get("num_attention_heads"))
 
 
 def cache_budget_gib(
@@ -150,6 +204,8 @@ def _unsupported(text: dict[str, Any], length: int) -> str | None:
         return "the model uses latent (MLA) attention, whose cache is compressed"
     if any(text.get(key) for key in _RECURRENT_KEYS):
         return "the model is a hybrid with recurrent or linear-attention layers"
+    if text.get("block_configs"):
+        return "the model's layers differ from each other"
     kinds = set(text.get("layer_types") or ())
     if other := sorted(kinds - {"full_attention", "attention"}):
         return f"the model mixes attention types ({', '.join(map(str, other))})"

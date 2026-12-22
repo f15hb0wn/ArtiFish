@@ -12,6 +12,7 @@ from artifish.errors import ConfigError, DataError, EndpointError, GateFailedErr
 from artifish.eval.report import comparison_report, reliability, run_report
 from artifish.eval.results import load_run
 from artifish.fsio import read_jsonl, write_jsonl
+from fakes.openai_server import FakeOpenAI
 
 runner = CliRunner()
 
@@ -115,6 +116,29 @@ def test_incomplete_run_exits_with_an_error_until_repeated(prompts, endpoint, tm
         reliability(load_run(tmp_path / "r"), [1])
     assert "INCOMPLETE" in run_report(load_run(tmp_path / "r"))
     invoke(*args)
+
+
+def test_repeating_a_command_says_what_was_reused(prompts, endpoint, tmp_path):
+    args = ("run", prompts, "--model", "new", "-o", tmp_path / "r")
+    assert "reused" not in invoke(*args, "--samples", 1).stderr
+    more = " ".join(invoke(*args, "--samples", 2).stderr.split())
+    assert "reused 16 of 32 answers" in more
+    assert "--adapter" in more
+    again = invoke(*args, "--samples", 2, "--json")
+    assert "nothing was asked" in " ".join(again.stderr.split())
+    assert "new --out" in " ".join(again.stderr.split())
+    assert json.loads(again.stdout)["reused"] == 32
+    assert len(endpoint.bodies()) == 32
+
+
+def test_url_change_is_an_option(prompts, endpoint, tmp_path, monkeypatch):
+    args = ("run", prompts, "--model", "new", "-o", tmp_path / "r", "--samples", 1)
+    invoke(*args)
+    with FakeOpenAI("good", models=["new"]) as other:
+        monkeypatch.setenv("ARTIFISH_ENDPOINT__BASE_URL", other.base_url)
+        result = invoke(*args, code=ConfigError)
+        assert "--allow-url-change" in str(result.exception)
+        invoke(*args, "--allow-url-change")
 
 
 def test_limit_and_overrides_reach_the_server(prompts, endpoint, tmp_path):

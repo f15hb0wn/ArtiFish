@@ -292,9 +292,10 @@ def _check_gate(
         )
     evaluated = report.get("candidate_adapter_sha256")
     if evaluated is None:
-        note(
-            "the gate report does not say which adapter files were scored; run 'artifish eval run' "
-            "with --adapter to record them"
+        problems.append(
+            "the gate report does not say which adapter files were scored: run 'artifish eval "
+            "run' again with --adapter and a new --out directory, then 'artifish eval gate' on "
+            "it, or use --force with --reason"
         )
     elif evaluated != target.digest:
         problems.append(f"the files in {target.path} are not the adapter that was evaluated")
@@ -392,8 +393,8 @@ def _require_safe_endpoint(settings: EndpointSettings) -> None:
     """Adapter routes accept a server-side path from anyone who can reach them."""
     if not is_private(settings) and settings.api_key is None:
         raise ConfigError(
-            f"refusing to manage adapters on {settings.base_url} without an API key: runtime "
-            "loading is only safe on loopback or on an authenticated endpoint. Set "
+            f"refusing to manage adapters on {redact(settings.base_url)} without an API key: "
+            "runtime loading is only safe on loopback or on an authenticated endpoint. Set "
             "endpoint.api_key or VLLM_API_KEY"
         )
 

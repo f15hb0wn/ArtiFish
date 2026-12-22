@@ -129,6 +129,7 @@ class Scan:
     files: dict[str, Path] = field(default_factory=dict)
     #: Office 97 files, with what to convert them to.
     unsupported: dict[str, str] = field(default_factory=dict)
+    #: Links to folders, to files outside the directory, or to nothing.
     skipped_links: list[str] = field(default_factory=list)
     #: Directories or names that could not be read, with the reason.
     unreadable: dict[str, str] = field(default_factory=dict)
@@ -148,17 +149,26 @@ def scan_files(data_dir: Path) -> Scan:
         scan.unreadable[_displayable(where)] = error.strerror or type(error).__name__
 
     for folder, folders, names in os.walk(root, onerror=unreadable):
-        folders[:] = sorted(name for name in folders if not name.startswith("."))
+        visible = sorted(name for name in folders if not name.startswith("."))
+        folders[:] = [name for name in visible if not Path(folder, name).is_symlink()]
+        for name in set(visible) - set(folders):
+            linked = Path(folder, name).relative_to(root).as_posix()
+            scan.skipped_links.append(_displayable(linked))
         for name in sorted(names):
             path = Path(folder, name)
             relative = path.relative_to(root).as_posix()
             # '~$' marks the lock files Office leaves next to open documents.
             if name.startswith((".", "~$")):
                 continue
-            if path.suffix.lower() in LEGACY_FORMATS:
-                scan.unsupported[relative] = f"convert to {LEGACY_FORMATS[path.suffix.lower()]}"
-            elif is_supported(path):
+            if is_supported(path):
                 _classify(scan, root, path, relative)
+            elif path.is_symlink() and not os.path.exists(path):  # noqa: PTH110
+                # Perhaps a folder on a share that is not mounted. Path.exists
+                # would raise when the target may not be looked at.
+                scan.skipped_links.append(_displayable(relative))
+            elif path.suffix.lower() in LEGACY_FORMATS:
+                scan.unsupported[relative] = f"convert to {LEGACY_FORMATS[path.suffix.lower()]}"
+    scan.skipped_links.sort()
     return scan
 
 
@@ -173,7 +183,7 @@ def _classify(scan: Scan, root: Path, path: Path, relative: str) -> None:
     except UnicodeEncodeError:
         scan.unreadable[_displayable(relative)] = "the name is not valid UTF-8; rename it"
         return
-    if path.is_symlink() and not path.resolve().is_relative_to(root):
+    if path.is_symlink() and not _leads_to_a_file_in(root, path):
         scan.skipped_links.append(relative)
         return
     try:
@@ -182,6 +192,15 @@ def _classify(scan: Scan, root: Path, path: Path, relative: str) -> None:
         regular = True  # keep it, so that reading it reports the real problem
     if regular:
         scan.files[relative] = path
+
+
+def _leads_to_a_file_in(root: Path, link: Path) -> bool:
+    try:
+        return link.resolve(strict=True).is_relative_to(root)
+    except PermissionError:
+        return True  # keep it, so that reading it reports the real problem
+    except (OSError, RuntimeError):  # broken, or a loop
+        return False
 
 
 # --- ingestion --------------------------------------------------------------

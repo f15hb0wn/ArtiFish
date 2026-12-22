@@ -22,7 +22,7 @@ class Reranker(Protocol):
 
 def open_reranker(settings: Settings) -> Reranker:
     model = settings.rag.reranker_model
-    if model is None:
+    if not model:
         return NoRerank()
     if model == LEXICAL:
         return LexicalReranker()

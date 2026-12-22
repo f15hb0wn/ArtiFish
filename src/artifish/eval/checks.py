@@ -25,6 +25,8 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from artifish.eval.choice import extract_choice
+
 _FLAGS = {"i": re.IGNORECASE, "m": re.MULTILINE, "s": re.DOTALL}
 
 # Any language tag, or the end of one block would be read as the start of the next.
@@ -35,25 +37,12 @@ _TYPOGRAPHY = str.maketrans(
     {"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2010": "-", "\u2011": "-"}
 )
 
-# Skips digits that are part of an identifier (T1110), an address or a version.
+# Skips digits that are part of an identifier (T1110, event_3), an address, a
+# version or a hexadecimal value, but not the Markdown emphasis in "_3_".
 _NUMBER = re.compile(
-    r"(?<![\w.])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?(?!\.?\d|,\d{3})",
+    r"(?<![A-Za-z0-9.])(?<![A-Za-z0-9]_)[-+]?(?!0[xX][0-9a-fA-F])"
+    r"(?:(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|\.\d+)(?:[eE][-+]?\d+)?(?!\.?\d|,\d{3})",
     re.ASCII,
-)
-
-# "Answer: A brute force attack" is a sentence, not a choice of option A, so a
-# letter followed by an ordinary word does not count.
-_LETTER_END = r"(?![\w'])(?![ \t]+(?!because\b|since\b|as\b|is\b|and\b|but\b|with\b)[a-z])"
-_CHOICE_PATTERNS = (
-    # "Answer: B", "the correct answer is (B)", "the best option is B"
-    re.compile(
-        r"(?i:\b(?:answer\W{0,6}(?:is\b|would be\b)?|(?:option|choice)\s+(?:is|would be)\b))"
-        rf"\W{{0,6}}(?i:(?:option|choice)\W{{1,4}})?([A-Z]){_LETTER_END}"
-    ),
-    re.compile(r"\\boxed\{\W*([A-Z])\W*\}"),
-    # "B", "**B**", "(B) text", "B. text", "B - text"; not the path "C:\Windows"
-    re.compile(r"(?m)^\W{0,4}([A-Z])(?:\W*$|[).]|:(?!\\)|\*\*|\s+[-\u2013\u2014]\s)"),
-    re.compile(rf"(?i:\b(?:option|choice))\W{{0,4}}([A-Z]){_LETTER_END}"),
 )
 
 
@@ -237,29 +226,6 @@ def extract_json(answer: str) -> dict[str, Any] | list[Any] | None:
             continue
         if isinstance(value, (dict, list)):
             return value
-    return None
-
-
-def extract_choice(answer: str, options: str = "ABCD") -> str | None:
-    """The chosen letter, or ``None`` when the answer never commits to one.
-
-    An explicit "answer is X" beats a bare option letter, and the last such
-    statement wins because models sometimes correct themselves.
-    """
-    text = answer.strip()
-    if len(text) == 1:
-        text = text.upper()
-    found: list[list[str]] = [
-        [letter for letter in pattern.findall(text) if letter in options]
-        for pattern in _CHOICE_PATTERNS
-    ]
-    answer_is, boxed, line_start, option = found
-    if explicit := answer_is or boxed:
-        return explicit[-1]
-    # Without that, several letters mean the model listed the options instead.
-    for letters in (line_start, option):
-        if letters:
-            return letters[0] if len(set(letters)) == 1 else None
     return None
 
 

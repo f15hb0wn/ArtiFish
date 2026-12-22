@@ -35,10 +35,18 @@ def endpoint_settings(
     if values["api_key"] is None and (key := os.environ.get(API_KEY_ENV)):
         values["api_key"] = SecretStr(key)
     try:
-        return EndpointSettings.model_validate(values)
+        settings = EndpointSettings.model_validate(values)
+        httpx.URL(settings.base_url)
     except ValidationError as exc:
         problems = "; ".join(str(e["msg"]) for e in exc.errors(include_input=False))
         raise ConfigError(f"invalid endpoint: {problems}") from None
+    except httpx.InvalidURL:
+        # The original message can quote a part of the password.
+        raise ConfigError(
+            "invalid endpoint: the URL cannot be parsed. If it contains a password, "
+            "percent-encode the characters / ? # and @ in it"
+        ) from None
+    return settings
 
 
 def server_root(base_url: str) -> str:

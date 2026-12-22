@@ -187,6 +187,17 @@ class ServePlan(BaseModel):
         return smallest_rank(max(needed)) if needed else _DEFAULT_LORA_RANK
 
     @property
+    def full_precision(self) -> bool:
+        """Whether extra_args make vLLM serve in float32, which doubles its memory use."""
+        dtype = ""
+        for index, arg in enumerate(self.extra_args):
+            flag, _, value = arg.partition("=")
+            # argparse accepts a prefix, and the last of several options wins.
+            if flag.startswith("--dt") and "--dtype".startswith(flag):
+                dtype = value or "".join(self.extra_args[index + 1 : index + 2])
+        return dtype in ("float", "float32")
+
+    @property
     def is_private(self) -> bool:
         return is_loopback(self.host)
 
@@ -390,7 +401,11 @@ def _context_warnings(plan: ServePlan) -> list[str]:
         )
     if length is None or length < _LARGE_CONTEXT:
         return notes
-    estimate = kv.estimate(config, plan.max_model_len) if config else None
+    estimate = (
+        kv.estimate(config, plan.max_model_len, full_precision=plan.full_precision)
+        if config
+        else None
+    )
     cost = (
         f" (roughly {estimate.gib_per_request:.1f} GiB for one full-length request)"
         if estimate and estimate.unsupported is None

@@ -143,4 +143,6 @@ def _index_in_memory(settings: Settings, embedder: Embedder, spec: IndexSpec) ->
         manifest.close()
     for path, error in report.failed.items():
         log.warning("%s was not indexed: %s", path, error)
+    for path in report.skipped_links:
+        log.warning("%s was not indexed: linked folders and outside files are skipped", path)
     return store

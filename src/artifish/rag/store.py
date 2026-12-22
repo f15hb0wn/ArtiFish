@@ -498,6 +498,7 @@ class CassandraStore:
             f"CREATE TABLE IF NOT EXISTS {self._catalog} (name text PRIMARY KEY, "
             "embedding_model text, dimension int, index_id text)"
         )
+        self._forget_dropped_table()
         run(
             f"CREATE TABLE IF NOT EXISTS {self._table} (source text, chunk_id text, "
             f"ordinal int, body text, embedding vector<float, {spec.dimension}>, "
@@ -517,6 +518,27 @@ class CassandraStore:
         if info is None:
             raise EndpointError("Cassandra did not store the collection's description")
         return info
+
+    def _forget_dropped_table(self) -> None:
+        """Delete a description whose table was dropped by hand.
+
+        Keeping it would give the new, empty table the old index id, and the
+        ingest manifest would take every document for indexed.
+        """
+        row = self._session.execute(
+            f"SELECT index_id FROM {self._catalog} WHERE name = %s",  # noqa: S608
+            (self._collection,),
+        ).one()
+        # In this order, and only for the id just read: another process may be
+        # creating the same collection, and its description must stay.
+        if row is None or self._exists(
+            "tables", keyspace_name=self._keyspace, table_name=self._collection
+        ):
+            return
+        self._session.execute(
+            f"DELETE FROM {self._catalog} WHERE name = %s IF index_id = %s",  # noqa: S608
+            (self._collection, row.index_id),
+        )
 
     def _check_column(self, spec: IndexSpec) -> None:
         """Catch a table left by an interrupted run or made by another program."""

@@ -260,7 +260,7 @@ def _measure(client: ChatClient, config: BenchConfig, prompt: str) -> Sample:
         for _ in stream:
             pass
     except EndpointError as exc:
-        return Sample(error=str(exc))
+        return Sample(error=redact(str(exc)))
     if stream.completion_tokens is None:
         return Sample(error="the server did not report token usage for a streamed answer")
     if stream.ttft_s is None:

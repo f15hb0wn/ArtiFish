@@ -322,6 +322,9 @@ def test_train_reload_merge_and_generate(make_recipe, tiny, tmp_path):
         out = merged.generate(ids, max_new_tokens=4, do_sample=False)
     assert out.shape[1] > ids.shape[1]
     assert AutoTokenizer.from_pretrained(merged_dir).chat_template == CHATML
+    (tmp_path / "new").touch()
+    for file in (*recipe.adapter_dir.iterdir(), *merged_dir.iterdir()):
+        assert file.stat().st_mode == (tmp_path / "new").stat().st_mode, file
 
     with pytest.raises(ConfigError, match="not an empty directory"):
         merge_adapter(recipe.output_dir, merged_dir)
@@ -521,6 +524,37 @@ def test_hub_dataset_columns_are_converted(monkeypatch, rows):
     contents = [m["content"] for m in loaded.examples[0]["messages"]]
     assert contents == ["do\n\nx", "y"]
     assert len(loaded.sha256) == 64
+
+
+def tool_row(name: str, argument: str) -> dict:
+    parameters = {"type": "object", "properties": {argument: {"type": "string"}}}
+    call = {"type": "function", "function": {"name": name, "arguments": {argument: "x"}}}
+    return {
+        "tools": [{"type": "function", "function": {"name": name, "parameters": parameters}}],
+        "messages": [
+            {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [call]},
+        ],
+    }
+
+
+@pytest.mark.parametrize("as_text", [False, True])
+def test_hub_dataset_keeps_tool_definitions(monkeypatch, as_text):
+    datasets = pytest.importorskip("datasets")
+    rows = [tool_row("block_ip", "ip"), tool_row("lock_user", "user")]
+    stored = [{**r, "tools": json.dumps(r["tools"])} for r in rows] if as_text else rows
+    table = datasets.Dataset.from_list(stored)
+    monkeypatch.setattr(datasets, "load_dataset", lambda *_a, **_k: table)
+    examples = load_dataset("hub:org/data").examples
+    assert [{k: e[k] for k in ("tools", "messages")} for e in examples] == rows
+
+
+def test_hub_dataset_with_unreadable_tools(monkeypatch):
+    datasets = pytest.importorskip("datasets")
+    table = datasets.Dataset.from_list([{**tool_row("f", "x"), "tools": "f(x)"}])
+    monkeypatch.setattr(datasets, "load_dataset", lambda *_a, **_k: table)
+    with pytest.raises(DataError, match="row 1: 'tools' must be"):
+        load_dataset("hub:org/data")
 
 
 def test_unreachable_hub_is_a_readable_error(monkeypatch):

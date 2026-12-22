@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import html
+import inspect
+import random
 import threading
 import time
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -16,10 +19,12 @@ from artifish.chat.app import chat_messages, rated_exchange, run_turn
 from artifish.chat.cli import app as chat_cli
 from artifish.chat.cli import open_backend
 from artifish.chat.render import (
-    answer_markdown,
+    MESSAGE_START,
+    answer_html,
     is_web_link,
     notices_html,
     plain_markdown,
+    question_html,
     sources_html,
 )
 from artifish.chat.security import PageGuard, check_exposure, login_check
@@ -28,6 +33,7 @@ from artifish.chat.terminal import printable, repl
 from artifish.config import ChatSettings, Settings, load_settings
 from artifish.errors import ConfigError, EndpointError
 from artifish.rag.retrieve import Passage
+from fakes.hostile import HOSTILE_MARKDOWN
 
 REPO = Path(__file__).parents[2]
 GOOD_PASSWORD = "correct horse battery"
@@ -36,37 +42,144 @@ GOOD_PASSWORD = "correct horse battery"
 # --- rendering ----------------------------------------------------------------
 
 
+class Elements(HTMLParser):
+    """What a browser would build from the HTML of a message."""
+
+    def __init__(self, markup: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self.tags: list[tuple[str, dict[str, str | None]]] = []
+        self.text = ""
+        self.feed(markup)
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        self.tags.append((tag, dict(attrs)))
+
+    def handle_data(self, data):
+        self.text += data
+
+    def handle_comment(self, data):
+        raise AssertionError(f"a comment: {data}")
+
+    handle_decl = handle_pi = unknown_decl = handle_comment
+
+    def named(self, name):
+        return [attrs for tag, attrs in self.tags if tag == name]
+
+
+KEY = MESSAGE_START.split('"')[1]
+
+#: Every attribute that a message may have. Values are checked separately.
+ATTRIBUTES = {
+    "div": {"class", "data-source"}, "a": {"href", "title", "target", "rel"},
+    "ol": {"start"}, "th": {"style"}, "td": {"style"},
+    "button": {"type", "class", "title", "aria-label"}, "span": {"class"}, "path": {"d"},
+    "svg": {"viewbox", "width", "height", "fill", "stroke", "aria-hidden"},
+    **{tag: set() for tag in ("p", "br", "hr", "em", "strong", "s", "code", "pre", "ul", "li",
+                              "blockquote", "table", "thead", "tbody", "tr", "h1", "h2")},
+}  # fmt: skip
+
+
+def assert_inert(markup: str) -> Elements:
+    page = Elements(markup)
+    for tag, attrs in page.tags:
+        assert set(attrs) <= ATTRIBUTES[tag], (tag, attrs)
+        assert attrs.get("style", "text-align:left")[:11] == "text-align:", attrs
+        assert "href" not in attrs or is_web_link(attrs["href"]), attrs
+        assert tag not in {"div", "span", "button"} or attrs.get("class") in {
+            f"{KEY} af-message prose", "code_wrap", "copy-text", "check", "copy_code_button"
+        }  # fmt: skip
+    return page
+
+
 def test_raw_html_in_an_answer_becomes_text():
-    shown = answer_markdown('see <script>x()</script> <img src="http://e.vil/a">')
-    assert "<" not in shown
-    assert "&lt;script>" in shown
+    page = assert_inert(answer_html('see <script>x()</script> <img src="http://e.vil/a">'))
+    assert page.text == 'see <script>x()</script> <img src="http://e.vil/a">\n'
 
 
-@pytest.mark.parametrize("image", ["![a](http://e.vil/?q=1)", "![a][ref]", "text ![](//e.vil)"])
-def test_markdown_images_do_not_load(image):
-    assert "![" not in answer_markdown(image)
+@pytest.mark.parametrize("text", HOSTILE_MARKDOWN)
+def test_no_part_of_an_answer_becomes_an_element(text):
+    page = assert_inert(answer_html(text))
+    assert "<" in page.text, "shown, not dropped"
 
 
-def test_code_is_shown_unchanged():
-    text = "Run:\n```html\n<b>![x](y)</b>\n```\nor `a < b` and <i>"
-    assert answer_markdown(text) == "Run:\n```html\n<b>![x](y)</b>\n```\nor `a < b` and &lt;i>"
+def test_no_combination_of_markup_becomes_an_element():
+    pieces = [
+        "`", "``", "```", "~~~", "\\", "\n", "\n\n", "    ", "\t", "- ", "> ", "1. ", "|",
+        "|-|-|\n",
+        "<b style=position:fixed>", "</code></pre>", "<!--", "-->", "<![CDATA[", "<?x", "<script>",
+        "![a](http://e.vil/)", "[a](", "<http://e.vil/", ">", '"', "'", ")", "&lt;b&gt;", "&#60;i>",
+        "[r]: http://e.vil/ '", "[r]", "http://e.vil/\"onclick=x", "*", "_", "~~", "#", "mermaid\n",
+        "\0", "\r", "\u2028", "text",
+    ]  # fmt: skip
+    choose = random.Random(0)
+    for _ in range(3000):
+        assert_inert(answer_html("".join(choose.choices(pieces, k=choose.randint(2, 14)))))
 
 
-def test_unclosed_fence_runs_to_the_end_while_streaming():
-    assert answer_markdown("```\n<b>") == "```\n<b>"
+@pytest.mark.parametrize("image", ["![a](http://e.vil/?q=1)", "![a][r]\n\n[r]: http://e.vil/?q=1"])
+def test_markdown_images_become_links(image):
+    page = assert_inert(answer_html(image))
+    assert [link["href"] for link in page.named("a")] == ["http://e.vil/?q=1"]
 
 
-def test_shorter_or_other_fence_does_not_close_a_block():
-    text = "````\n```\n<b>\n~~~~\n<i>\n````\n<u>"
-    assert answer_markdown(text) == "````\n```\n<b>\n~~~~\n<i>\n````\n&lt;u>"
+@pytest.mark.parametrize("url", ["javascript:x()", "data:text/html,x", "//e.vil", "/logout"])
+def test_only_web_links_are_clickable(url):
+    page = assert_inert(answer_html(f"[a]({url})"))
+    assert page.text == f"[a]({url})\n"
 
 
-def test_diagrams_are_shown_as_source():
-    assert answer_markdown("```Mermaid\ngraph TD\n```") == "```text\ngraph TD\n```"
+def test_markdown_keeps_its_structure():
+    text = "# T\n\n1. *a*\n2. **b**\n\n| x | y |\n|:-:|---|\n| `<i>` | ~~2~~ |\n\none\ntwo"
+    tags = [tag for tag, _ in assert_inert(answer_html(text)).tags]
+    for tag in ("h1", "ol", "em", "strong", "table", "th", "code", "s", "br"):
+        assert tag in tags
 
 
-def test_autolinks_still_work():
-    assert answer_markdown("<https://example.org/a>") == "<https://example.org/a>"
+@pytest.mark.parametrize(
+    "text",
+    ["```html\n{}```", "~~~~\n{}~~~~", "```mermaid\n{}", "```{{.x #y}}\n{}```\n", "````\n{}````"],
+)
+def test_code_is_shown_unchanged(text):
+    code = "\tif (a<b && c>d)\n    <b>![x](y)</b>\n\n  \\` ``x``\n"
+    markup = answer_html(text.format(code))
+    page = assert_inert(markup)
+    assert page.text.strip("\n") == code.strip("\n")
+    assert len(page.named("pre")) == 1
+    assert inspect.cleandoc(markup) == markup, "Gradio does this to every message"
+
+
+def test_web_addresses_in_prose_are_clickable():
+    text = (
+        "See https://e.org/a_b_c?x=1&y=2, (http://e.org/b) and https://e.org/w/C_(x). "
+        "**https://e.org/d** `https://e.org/code` [https://e.org/e](https://e.org/f)"
+    )
+    page = assert_inert(answer_html(text))
+    assert [link["href"] for link in page.named("a")] == [
+        "https://e.org/a_b_c?x=1&y=2", "http://e.org/b", "https://e.org/w/C_(x)",
+        "https://e.org/d", "https://e.org/f",
+    ]  # fmt: skip
+    assert page.text.startswith("See https://e.org/a_b_c?x=1&y=2, (http://e.org/b) and")
+
+
+def test_look_alike_names_are_not_prettified():
+    page = assert_inert(answer_html("<https://xn--pypl-2ve.com/>"))
+    assert page.text == "https://xn--pypl-2ve.com/\n"
+
+
+@pytest.mark.parametrize("make", [answer_html, question_html])
+def test_a_message_carries_its_own_text_for_copying(make):
+    text = 'a "b" <c>\n\t&lt; `d`'
+    markup = make(text)
+    assert markup.startswith(MESSAGE_START)
+    assert Elements(markup).tags[0][1]["data-source"] == text
+
+
+@pytest.mark.parametrize("typed", ["  # title\n\n\t*x* <b>`c`</b> &lt; http://a\r\n", "<13>sshd"])
+def test_a_typed_message_is_shown_as_typed(typed):
+    page = Elements(question_html(typed))
+    assert page.text == typed
+    assert len(page.tags) == 1
 
 
 @pytest.mark.parametrize(
@@ -74,7 +187,7 @@ def test_autolinks_still_work():
     ["# title", "<13>sshd", "*x* _y_", "[a](http://b)", "![a](b)", "`c`", "- item", "1. item",
      "> quote", "    code", "a | b", "~~x~~", "&lt;", "===", "\\*"],
 )  # fmt: skip
-def test_a_typed_message_is_shown_as_typed(typed):
+def test_a_name_is_escaped_for_markdown(typed):
     shown = plain_markdown(typed)
     assert shown != typed
     assert html.unescape(shown).replace("\xa0", " ") == typed
@@ -151,6 +264,13 @@ def test_login_needs_both_parts_right():
     assert not allowed("ana", "x") and not allowed("bob", GOOD_PASSWORD)
     assert not allowed("än", "ü"), "non-ASCII input must not crash the login"
     assert login_check(ChatSettings()) is None
+
+
+@pytest.mark.parametrize("blank", ["", "  "])
+def test_blank_credentials_do_not_lock_everyone_out(blank):
+    chat = ChatSettings(username=blank, password=blank)
+    check_exposure(chat)
+    assert login_check(chat) is None
 
 
 def request(host: str, *, local_only: bool, origin: str | None = None) -> dict:
@@ -347,3 +467,13 @@ def test_example_settings_document_every_field():
         assert name in blocks, f"section {name} is not documented"
         for field in fields:
             assert f"\n{field}:" in blocks[name], f"{name}.{field} is not documented"
+
+
+def test_an_empty_model_name_with_local_means_the_configured_one(monkeypatch):
+    loaded = []
+    monkeypatch.setattr(
+        "artifish.chat.cli.LocalBackend.load",
+        lambda settings, adapter: loaded.append(settings.model.id),
+    )
+    open_backend(Settings(), True, None, "")
+    assert loaded == [Settings().model.id]

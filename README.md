@@ -75,10 +75,13 @@ artifish train check recipes/small-qlora.yaml
 artifish train run recipes/small-qlora.yaml --set output_dir=outputs/soc
 ```
 
-**3. Serve the base model and the candidate side by side.** This runs in the vLLM virtualenv.
+**3. Serve the base model and the candidate side by side.** `vllm` must be on `PATH`; append its
+virtualenv, here `/opt/vllm`.
 
 ```bash
-artifish serve run examples/deploy/serve.yaml --lora soc=outputs/soc/adapter
+PATH="$PATH:/opt/vllm/bin" artifish serve run examples/deploy/serve.yaml \
+  --lora soc=outputs/soc/adapter
+# in a second terminal:
 artifish serve check --recipe examples/deploy/serve.yaml --tools --wait 600
 ```
 
@@ -130,10 +133,10 @@ language model that Transformers supports and that ships a chat template can be 
 
 ## The original scripts
 
-The standalone scripts from 0.1 are still in `RAG`, `chatbots`, `dataset-creation` and `fine-tuning`
-for reference. They are not maintained or part of the package;
-[Migrating from 0.1](docs/migrating.md) names the command that replaces each one. The public datasets
-and models made with them are on [WitFoo's Hugging Face page](https://huggingface.co/witfoo).
+The standalone scripts from 0.1 were replaced by the commands above;
+[Migrating from 0.1](docs/migrating.md) says which one replaces each. They remain available in the
+[git history](https://github.com/f15hb0wn/ArtiFish/tree/a8f95162f7a137b3d502c521cd2754c0c7ce933d). The public datasets and models made with them are on
+[WitFoo's Hugging Face page](https://huggingface.co/witfoo).
 
 ## Licence
 

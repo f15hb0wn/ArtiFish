@@ -3,7 +3,7 @@
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [1.0.0] - 2026-12-21
+## [1.0.0] - 2026-12-22
 
 ArtiFish is now an installable package with one command, `artifish`, instead of scripts that were
 edited before each run. See [Migrating from 0.1](https://github.com/f15hb0wn/ArtiFish/blob/main/docs/migrating.md).
@@ -38,8 +38,10 @@ edited before each run. See [Migrating from 0.1](https://github.com/f15hb0wn/Art
 - TLS certificates of Cassandra clusters are verified.
 - Retrieved text and model answers are treated as untrusted.
 
-### Deprecated
+### Removed
 
-- The scripts in `RAG`, `chatbots`, `dataset-creation` and `fine-tuning` are kept for reference only.
+- The scripts in `RAG`, `chatbots`, `dataset-creation` and `fine-tuning`, with their
+  `requirements.txt` and `settings.yaml.example.yaml`. They remain available in the
+  [git history](https://github.com/f15hb0wn/ArtiFish/tree/a8f95162f7a137b3d502c521cd2754c0c7ce933d).
 
 [1.0.0]: https://github.com/f15hb0wn/ArtiFish/releases/tag/v1.0.0

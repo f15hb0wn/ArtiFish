@@ -9,9 +9,12 @@ model behind it cannot generate.
 from __future__ import annotations
 
 import json
+import os
+import socket
 import time
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -69,6 +72,28 @@ class ToolStream:
     calls: dict[int, ToolCall] = field(default_factory=dict)
     text: str = ""
     finish_reason: str | None = None
+
+
+def check_port_free(settings: EndpointSettings) -> Check:
+    """Nothing accepts connections at the endpoint's address yet.
+
+    Run before a server starts. vLLM notices a taken port only after a slow
+    import, and until then the other server would pass the readiness checks.
+    """
+    url = httpx.URL(settings.base_url)
+    port = url.port or (443 if url.scheme == "https" else 80)
+
+    def probe() -> str:
+        try:
+            socket.create_connection((url.host, port), timeout=min(5.0, settings.timeout_s)).close()
+        except OSError:
+            return f"nothing accepts connections on {url.host}:{port}"
+        raise EndpointError(
+            f"something already accepts connections on {url.host}:{port}; stop it or choose "
+            "another port"
+        )
+
+    return _timed("port", probe)
 
 
 def check_live(settings: EndpointSettings) -> Check:
@@ -162,14 +187,21 @@ def wait_until_ready(
     *,
     poll_s: float = 2.0,
     on_wait: Callable[[Check], None] = lambda _: None,
+    alive: Callable[[], bool] = lambda: True,
 ) -> list[Check]:
     """Repeat ``probe`` until every check passes or ``wait_s`` runs out.
 
-    A rejected key does not get better with time, so that ends the wait.
+    A rejected key does not get better with time, so that ends the wait. So does
+    the end of the server process, even if the checks pass: then another server
+    is answering on its port. A process that has yet to notice the taken port is
+    still alive, so rule that out with ``check_port_free`` before starting it.
     """
     deadline = time.monotonic() + wait_s
     while True:
         checks = probe()
+        if not alive():
+            detail = "the server process has exited; its log says why"
+            return [*checks, Check("process", False, detail)]
         failed = next((check for check in checks if not check.ok), None)
         if failed is None or failed.status in (401, 403):
             return checks
@@ -177,6 +209,23 @@ def wait_until_ready(
             return checks
         on_wait(failed)
         time.sleep(poll_s)
+
+
+def process_alive(pid: int) -> bool:
+    """Whether the process is running. POSIX only: on Windows ``os.kill`` would end it."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass  # It exists and belongs to someone else.
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return True  # No /proc here, or it hides other users' processes.
+    # An exited process keeps its id until its parent collects it. The state
+    # follows the name, which is in parentheses and may contain some itself.
+    return stat.rpartition(")")[2].split()[0] not in ("Z", "X")
 
 
 def assemble_tool_stream(events: Iterable[dict[str, Any]]) -> ToolStream:
@@ -199,6 +248,11 @@ def assemble_tool_stream(events: Iterable[dict[str, Any]]) -> ToolStream:
 
 
 def _validate_tool_stream(result: ToolStream) -> None:
+    if result.finish_reason == "abort":
+        raise EndpointError(
+            "the server aborted the request before the answer was finished. It may be shutting "
+            "down; check its log and try again"
+        )
     if not result.calls:
         if any(mark in result.text for mark in _RAW_MARKUP):
             raise EndpointError(

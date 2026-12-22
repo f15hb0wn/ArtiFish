@@ -275,7 +275,10 @@ def _significant(stats: Comparison, min_uplift: float) -> Condition:
         detail += f". This set usually detects a change of {mde:.3f} or more"
         if 0 < min_uplift < mde:
             needed = round(len(stats.differences) * (mde / min_uplift) ** 2)
-            detail += f"; detecting {min_uplift:.3f} would take about {needed} prompts"
+            detail += (
+                f"; showing that an uplift of {min_uplift:.3f} is above 0 would take about "
+                f"{needed} prompts"
+            )
     return Condition("uplift is real", passed, detail)
 
 

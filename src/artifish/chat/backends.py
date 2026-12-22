@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import threading
 from collections.abc import Callable, Generator, Iterator, Sequence
 from pathlib import Path
@@ -161,7 +162,7 @@ class LocalBackend:
         self.name = name
         self.context_tokens = min(context_tokens, _model_limit(model) or context_tokens)
         self._eos_ids = _eos_token_ids(model, tokenizer)
-        self._hidden_tokens = [t for t in tokenizer.all_special_tokens if t not in (OPEN, CLOSE)]
+        self._special = _special_tokens(tokenizer)
         # One model cannot run two generations at once in the same process.
         self._busy = threading.Lock()
 
@@ -239,10 +240,7 @@ class LocalBackend:
             ) from exc
 
     def _defuse(self, text: str) -> str:
-        for token in self._hidden_tokens:
-            if token in text:
-                text = text.replace(token, f"{token[0]} {token[1:]}")
-        return text
+        return self._special.sub(lambda match: f"{match[0][0]} {match[0][1:]}", text)
 
     def _generate(
         self,
@@ -307,9 +305,7 @@ class LocalBackend:
                 source.reasoning = splitter.reasoning
 
     def _without_special_tokens(self, text: str) -> str:
-        for token in self._hidden_tokens:
-            text = text.replace(token, "")
-        return text
+        return self._special.sub("", text)
 
     def _sampling(self, max_tokens: int, temperature: float) -> dict[str, Any]:
         options: dict[str, Any] = {
@@ -322,6 +318,19 @@ class LocalBackend:
         if temperature > 0:
             return {**options, "do_sample": True, "temperature": temperature, "top_p": self._top_p}
         return {**options, "do_sample": False, "temperature": None, "top_p": None, "top_k": None}
+
+
+def _special_tokens(tokenizer: Any) -> re.Pattern[str]:
+    """Matches every control token except the think tags.
+
+    ``all_special_tokens`` alone is not enough: Llama 3 tokenizers list only
+    the first and last token there, and their role markers just as added.
+    """
+    added = getattr(tokenizer, "added_tokens_decoder", {}).values()
+    names = {*tokenizer.all_special_tokens, *(str(token) for token in added if token.special)}
+    longest_first = sorted(names - {OPEN, CLOSE, ""}, key=len, reverse=True)
+    # An empty alternation would match everywhere; "(?!)" matches nowhere.
+    return re.compile("|".join(map(re.escape, longest_first)) or "(?!)")
 
 
 def _stop_when(stop: threading.Event) -> Any:

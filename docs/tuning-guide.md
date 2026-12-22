@@ -40,7 +40,7 @@ Build the evaluation set before any of them. Without it you cannot tell which le
 | --- | --- | --- |
 | Target modules | all seven: `q k v o gate up down` | Adapters on attention alone do clearly worse, even with the same number of parameters ([LoRA Without Regret](https://thinkingmachines.ai/blog/lora/)). |
 | Rank | 16 to 32 | Enough for datasets of a few thousand rows. More rank also makes it easier to forget what the base model knew. |
-| Learning rate | `1.5e-4`, cosine | LoRA wants roughly ten times the rate used for full fine-tuning. |
+| Learning rate | `2e-4`, cosine | LoRA wants a much higher rate than full fine-tuning, often about ten times. |
 | Loss | assistant tokens only | Otherwise the model also learns to write the user's half of the conversation. |
 | Chat template | the tokenizer's own | A hand-written prompt format works in the notebook and fails on the server. |
 | Packing | off | Packed batches with a very large vocabulary need several times the memory in the loss. |
@@ -49,17 +49,13 @@ Things that fail quietly:
 
 - **`device_map="auto"` with 4-bit weights** can place layers on the CPU when memory is tight. Pin
   the model to one GPU so that it fails loudly instead.
-- **Training and evaluating on the same GPU at the same time** slows both down badly, most of all
-  on machines where CPU and GPU share memory.
-- **Highly parallel downloads** of a large model can exhaust memory on those same machines. Use
-  `--max-workers`.
-- **Missing optimised kernels.** Some hybrid architectures fall back to a slow pure-Python path when
-  an optional kernel package is not installed. If a step takes minutes, look for that warning first.
+- **Training and evaluating on the same GPU at the same time** slows both down.
+- **Answers longer than `max_length`** are cut, so the model never learns to end them.
+  `artifish train check` lists them.
 
 ## Evaluation
 
-- **Training loss does not tell you which adapter is better.** Lower loss with the same score is
-  common.
+- **Training loss does not tell you which adapter is better.** Compare scores on held-out prompts.
 - **Sample each prompt several times.** One sample measures luck. ArtiFish takes five.
 - **Compare on the same prompts.** ArtiFish bootstraps the per-prompt *difference* between two
   models, which detects much smaller changes than comparing two averages.

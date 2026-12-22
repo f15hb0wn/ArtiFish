@@ -91,7 +91,7 @@ def open_backend(
             )
         settings.endpoint.model = model or settings.endpoint.model
         return EndpointBackend(settings)
-    if model is not None:
+    if model:
         settings.model.id, settings.model.path = model, None
     typer.echo(f"Loading {settings.model.path or settings.model.id} ...", err=True)
     return LocalBackend.load(settings, adapter=adapter)

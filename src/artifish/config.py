@@ -10,12 +10,21 @@ from __future__ import annotations
 
 import ipaddress
 import os
+import re
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args, get_origin
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+    ValidationInfo,
+    field_validator,
+)
 
 from artifish.errors import ConfigError
 
@@ -41,6 +50,30 @@ class _Section(BaseModel):
     # far more expensive to find than one that is reported at start-up.
     model_config = ConfigDict(extra="forbid", validate_assignment=True)
 
+    @field_validator("*", mode="before")
+    @classmethod
+    def _empty_means_unset(cls, value: Any, info: ValidationInfo) -> Any:
+        # Compose files pass on unset variables as empty text. Taken literally
+        # that is a model without a name, or "." as the document directory.
+        name = str(info.field_name)
+        if not _is_blank(value) or name in _MAY_BE_BLANK:
+            return value
+        if _allows_none(cls.model_fields[name].annotation):
+            return None
+        raise ValueError("must not be empty; remove it to use the default")
+
+
+# Some models accept no system prompt.
+_MAY_BE_BLANK = {"system_prompt"}
+
+
+def _is_blank(value: Any) -> bool:
+    return isinstance(value, str) and not value.strip()
+
+
+def _allows_none(annotation: Any) -> bool:
+    return type(None) in get_args(annotation)
+
 
 class HubSettings(_Section):
     token: SecretStr | None = None
@@ -53,7 +86,7 @@ class ModelSettings(_Section):
     max_context_tokens: int = Field(default=8192, ge=512)
     # Reasoning models truncate mid-answer at small budgets, which reads as a
     # quality regression, so the default leaves room for the trace.
-    max_new_tokens: int = Field(default=1536, ge=1)
+    max_new_tokens: int = Field(default=2048, ge=1)
     temperature: float = Field(default=0.2, ge=0.0, le=2.0)
     top_p: float = Field(default=0.95, gt=0.0, le=1.0)
 
@@ -97,7 +130,7 @@ class RagSettings(_Section):
 
 
 class CassandraSettings(_Section):
-    hosts: list[str] = Field(default_factory=lambda: ["127.0.0.1"])
+    hosts: list[str] = Field(default_factory=lambda: ["127.0.0.1"], min_length=1)
     port: int = Field(default=9042, ge=1, le=65535)
     keyspace: str = Field(default="artifish", pattern=r"^[A-Za-z][A-Za-z0-9_]{0,47}$")
     username: str | None = None
@@ -130,6 +163,12 @@ class ChatSettings(_Section):
     system_prompt: str = "You are a careful cybersecurity assistant. Say so when you are unsure."
     feedback_dir: Path = Path("artifish_state/feedback")
 
+    @field_validator("host")
+    @classmethod
+    def _without_brackets(cls, value: str) -> str:
+        # The brackets around an IPv6 address belong to URLs, not to sockets.
+        return value.strip("[]")
+
 
 class Settings(_Section):
     hub: HubSettings = Field(default_factory=HubSettings)
@@ -140,6 +179,18 @@ class Settings(_Section):
     cassandra: CassandraSettings = Field(default_factory=CassandraSettings)
     web: WebSettings = Field(default_factory=WebSettings)
     chat: ChatSettings = Field(default_factory=ChatSettings)
+
+    @field_validator("judge", mode="before")
+    @classmethod
+    def _judge_needs_a_value(cls, value: Any) -> Any:
+        # The section itself switches the judge on, which empty settings must not do.
+        if (
+            isinstance(value, dict)
+            and value.keys() <= JudgeSettings.model_fields.keys()  # else report the typo
+            and all(item is None or _is_blank(item) for item in value.values())
+        ):
+            return None
+        return value
 
 
 def is_loopback(host: str) -> bool:
@@ -221,17 +272,55 @@ def _fold_legacy(raw: dict[str, Any], file: Path) -> dict[str, Any]:
     return out
 
 
+# Kubernetes describes a service named "artifish-chat" to every container in such
+# variables, for example ARTIFISH_CHAT_PORT=tcp://10.0.0.1:7860.
+_SERVICE_NAME = re.compile(r"_SERVICE_(HOST|PORT)(_\w+)?$|_PORT_\d+_(TCP|UDP|SCTP)")
+_SERVICE_VALUE = re.compile(r"(tcp|udp|sctp)://")
+
+
 def _apply_env(merged: dict[str, Any], env: Mapping[str, str]) -> None:
     for name, value in env.items():
-        if not name.startswith(ENV_PREFIX) or "__" not in name:
+        if not name.startswith(ENV_PREFIX):
+            continue
+        if "__" not in name:
+            _check_flat_name(name, value)
             continue
         section, _, field = name[len(ENV_PREFIX) :].lower().partition("__")
         if section not in Settings.model_fields:
             raise ConfigError(f"{name}: unknown settings section '{section}'")
-        parsed: Any = value
-        if value[:1] in "[{" and value:
-            try:
-                parsed = yaml.safe_load(value)
-            except yaml.YAMLError:
-                raise ConfigError(f"{name}: not a valid list or mapping") from None
-        merged.setdefault(section, {})[field] = parsed
+        merged.setdefault(section, {})[field] = _env_value(name, value, _annotation(section, field))
+
+
+def _check_flat_name(name: str, value: str) -> None:
+    """Report a single underscore between section and field, the likeliest typo."""
+    if _SERVICE_NAME.search(name) or _SERVICE_VALUE.match(value):
+        return
+    for section in Settings.model_fields:
+        start = f"{ENV_PREFIX}{section.upper()}"
+        if name.startswith(f"{start}_"):
+            meant = f"{start}__{name[len(start) + 1 :]}"
+            raise ConfigError(
+                f"{name}: section and setting are separated by two underscores: {meant}"
+            )
+
+
+def _annotation(section: str, field: str) -> Any:
+    """The type of a setting, or None if there is no such setting."""
+    declared = Settings.model_fields[section].annotation
+    for model in (declared, *get_args(declared)):
+        if isinstance(model, type) and issubclass(model, BaseModel):
+            info = model.model_fields.get(field)
+            return info.annotation if info else None
+    return None
+
+
+def _env_value(name: str, value: str, annotation: Any) -> Any:
+    if value == "null" and _allows_none(annotation):
+        return None
+    # Only where a list or mapping is expected: a password may start with "[".
+    if get_origin(annotation) in (list, dict) and value.startswith(("[", "{")):
+        try:
+            return yaml.safe_load(value)
+        except yaml.YAMLError:
+            raise ConfigError(f"{name}: not a valid list or mapping") from None
+    return value

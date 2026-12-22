@@ -107,6 +107,65 @@ def test_request_failures_leave_gaps_that_a_rerun_fills(server, tmp_path, caplog
     assert len(list(read_jsonl(tmp_path / "scores.jsonl"))) == 6, "errors were superseded"
 
 
+def test_answers_aborted_by_the_server_are_asked_again(server, tmp_path):
+    server.reply = {"content": "Let me", "finish_reason": "abort"}
+    run = evaluate(server, [checked("a")], tmp_path)
+    assert run.problems() == ["3 request error(s)"]
+    assert list(read_jsonl(tmp_path / "answers.jsonl")) == []
+    server.reply = "good"
+    run = evaluate(server, [checked("a")], tmp_path)
+    assert run.problems() == []
+    assert run.prompt_means() == {"a": 1.0}
+
+
+def test_an_aborted_judge_reply_only_repeats_the_judge(server, tmp_path, judge, grader):
+    server.reply = "good"
+    grader.reply = {"content": '{"score": 1}', "finish_reason": "abort"}
+    run = evaluate(server, [prompt("open")], tmp_path, judge=judge)
+    assert run.problems() == ["3 judge error(s)"]
+
+
+def test_another_server_is_refused_unless_allowed(server, tmp_path):
+    server.reply = "bad"
+    evaluate(server, [checked("a")], tmp_path, samples=2)
+    with FakeOpenAI("good") as other:
+        with pytest.raises(ConfigError, match=r"base_url.*--allow-url-change"):
+            evaluate(other, [checked("a")], tmp_path)
+        assert other.bodies() == []
+        run = evaluate(other, [checked("a")], tmp_path, allow_url_change=True)
+        assert len(other.bodies()) == 1
+    assert run.manifest.base_url == other.base_url
+
+
+def test_the_same_server_under_another_name_is_not_a_change(server, tmp_path):
+    evaluate(server, [checked("a")], tmp_path)
+    settings = EndpointSettings(
+        base_url=server.base_url.replace("127.0.0.1", "localhost"), model="base-model"
+    )
+    with ChatClient(settings) as c:
+        assert run_eval([checked("a")], tmp_path, c, SETTINGS, samples=3).reused == 3
+
+
+def test_a_run_behind_basic_auth_can_be_resumed(server, tmp_path):
+    server.reply = "good"
+    url = server.base_url.replace("://", "://user:hunter22pass@")
+    with ChatClient(EndpointSettings(base_url=url, model="base-model")) as c:
+        run_eval([checked("a")], tmp_path, c, SETTINGS, samples=1)
+        run = run_eval([checked("a")], tmp_path, c, SETTINGS, samples=2)
+    assert run.reused == 1
+    assert run.problems() == []
+    assert "hunter22pass" not in (tmp_path / "run.json").read_text()
+
+
+def test_reused_answers_are_counted(server, tmp_path, judge, grader):
+    server.reply = "good"
+    grader.reply = "hmm"
+    assert evaluate(server, [prompt("open")], tmp_path, samples=2, judge=judge).reused == 0
+    grader.reply = '{"score": 5}'
+    assert evaluate(server, [prompt("open")], tmp_path, judge=judge).reused == 2
+    assert evaluate(server, [prompt("open")], tmp_path, judge=judge).reused == 3
+
+
 def test_a_dead_server_stops_the_run_early(server, tmp_path):
     server.failures = [(500, "down")] * 1000
     prompts = [checked(f"p{i}") for i in range(50)]

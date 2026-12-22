@@ -19,6 +19,7 @@ from typing import Any
 
 from artifish.deps import require
 from artifish.errors import ArtifishError, ConfigError, DataError
+from artifish.fsio import apply_default_modes
 from artifish.train.datasource import LoadedDataset, load_dataset
 from artifish.train.loading import load_base_model, load_tokenizer
 from artifish.train.manifest import RunManifest, read_manifest
@@ -385,4 +386,5 @@ def _save_adapter(model: Any, tokenizer: Any, recipe: Recipe) -> None:
     # Embeddings are not trained; the default would ask the hub about them.
     model.save_pretrained(str(partial), save_embedding_layers=False)
     tokenizer.save_pretrained(str(partial))
+    apply_default_modes(partial)
     partial.replace(recipe.adapter_dir)

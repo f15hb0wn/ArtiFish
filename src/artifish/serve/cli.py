@@ -195,7 +195,7 @@ def estimate_command(
         float | None, typer.Option(help="Memory of one GPU, to estimate how many requests fit.")
     ] = None,
     weights_gib: Annotated[
-        float | None, typer.Option(help="Loaded weight size (default: size of the local files).")
+        float | None, typer.Option(help="Loaded weight size (default: from the local files).")
     ] = None,
     as_json: JsonOpt = False,
 ) -> None:
@@ -207,13 +207,15 @@ def estimate_command(
             f"config.json for '{plan.model}' is not on this machine; download the model or pass "
             "--model with its directory"
         )
-    estimate = kv.estimate(config, plan.max_model_len)
+    estimate = kv.estimate(config, plan.max_model_len, full_precision=plan.full_precision)
     if estimate.unsupported:
         raise ConfigError(
             f"cannot estimate: {estimate.unsupported}. Start the server and read the KV cache "
             "size it logs"
         )
-    weights = weights_gib if weights_gib is not None else kv.weights_gib(plan.model)
+    weights = weights_gib
+    if weights is None:
+        weights = kv.weights_gib(plan.model, full_precision=plan.full_precision)
     result: dict[str, Any] = {
         "estimate": True,
         "model": plan.model,
@@ -258,20 +260,42 @@ def check_command(
     wait: Annotated[
         float, typer.Option("--wait", min=0, help="Keep trying for this many seconds.")
     ] = 0.0,
+    pid: Annotated[
+        int | None,
+        typer.Option(min=1, max=2**31 - 1, help="Fail once this server process has exited."),
+    ] = None,
+    port_free: Annotated[
+        bool,
+        typer.Option("--port-free", help="Only check that nothing uses the port, before a start."),
+    ] = False,
     timeout: Annotated[float, typer.Option(min=0.1, help="Seconds allowed per request.")] = 60.0,
     as_json: JsonOpt = False,
 ) -> None:
     """Check that the server is alive and ready. Exits non-zero if any check fails."""
+    if pid is not None and os.name == "nt":
+        raise ConfigError("--pid is not available on Windows; use --wait on its own")
+    if port_free and (model or tools or wait or pid is not None):
+        raise ConfigError(
+            "--port-free is for the moment before a server starts; use it without --model, "
+            "--tools, --wait and --pid"
+        )
     settings, plan = _endpoint(ctx, recipe, url, timeout)
     expected = list(model or (plan.served_names if plan else ()))
     if not expected and settings.model:
         expected = [settings.model]
+
+    def probe() -> list[health.Check]:
+        if port_free:
+            return [health.check_port_free(settings)]
+        return health.readiness(settings, expected, tools=tools)
+
     checks = health.wait_until_ready(
-        lambda: health.readiness(settings, expected, tools=tools),
+        probe,
         wait,
         on_wait=lambda check: err.print(
             f"waiting: {check.name}: {check.detail}", markup=False, highlight=False
         ),
+        alive=lambda: pid is None or health.process_alive(pid),
     )
     ready = all(check.ok for check in checks)
     if as_json:
@@ -336,7 +360,9 @@ def bench_command(
             f"{level.errors} errors"
         ),
     )
-    report.server_command = plan.argv() if plan else None
+    if plan:
+        # Reports get shared. Only URLs are masked: model names must stay readable.
+        report.server_command = [redact(arg) if "://" in arg else arg for arg in plan.argv()]
     markdown = bench.to_markdown(report)
     if output is not None:
         write_json(output.with_name(f"{output.name}.json"), report.to_dict())

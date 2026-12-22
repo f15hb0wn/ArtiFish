@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 from pydantic import TypeAdapter, ValidationError
 
-from artifish.eval.checks import Check, extract_choice, extract_json, run_checks
+from artifish.eval.checks import Check, extract_json, run_checks
 
 ADAPTER = TypeAdapter(Check)
 
@@ -97,42 +97,23 @@ def test_json_fields_recurses_and_keeps_booleans_apart_from_numbers():
         ("range 5-10", 10, 0, 1),
         ("the count is 7 (technique T1110.003, host 10.0.0.1)", 7, 0, 1),
         ("none", 0, 0, 0),
+        ("The exit code is 3 (0x3)", 3, 0, 1),
+        ("The logon type is 10 (0xA).", 10, 0, 1),
+        ("The status is 0xC000006D", 0, 0, 0),
+        ("3x faster", 3, 0, 1),
+        ("2 hosts, so _3_", 3, 0, 1),
+        ("7 hosts, event_3", 7, 0, 1),
+        ("The ratio is .5", 0.5, 0, 1),
     ],
 )
 def test_numeric_reads_the_last_real_number(answer, value, tolerance, expected):
     assert score(answer, type="numeric", value=value, tolerance=tolerance) == expected
 
 
-@pytest.mark.parametrize(
-    ("answer", "letter"),
-    [
-        ("B", "B"),
-        ("b", "B"),
-        ("(B)", "B"),
-        ("**B**", "B"),
-        ("B) Password spraying", "B"),
-        ("B - Password spraying", "B"),
-        ("The answer is B.", "B"),
-        ("Answer: **C**", "C"),
-        ("The correct answer is (C), because of X.", "C"),
-        ("The correct answer is option D", "D"),
-        ("The best option is D", "D"),
-        ("Answer: A because it is", "A"),
-        ("Answer: B\nbecause it is", "B"),
-        ("Answer: A\nWait, that is wrong.\nAnswer: C", "C"),
-        (r"So \boxed{B}", "B"),
-        ("A) one\nB) two\nC) three\nThe answer is C", "C"),
-        ("A) one\nB) two\nC) three", None),
-        ("Answer: A brute force attack", None),
-        ("The answer is not A", None),
-        ("Answer: E", None),
-        ("C:\\Windows was changed", None),
-        ("Option A is tempting but option B is right", None),
-        ("I do not know", None),
-    ],
-)
-def test_choice_needs_a_commitment(answer, letter):
-    assert extract_choice(answer) == letter
+def test_choice_compares_the_letter_the_answer_settles_on():
+    assert score("Answer: C, A and B are wrong", type="choice", value="C") == 1
+    assert score("Answer: A and C", type="choice", value="C") == 0
+    assert score("Answer: E", type="choice", value="E", options="ABCDE") == 1
 
 
 @pytest.mark.parametrize(

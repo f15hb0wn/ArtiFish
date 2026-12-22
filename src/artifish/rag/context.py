@@ -45,6 +45,25 @@ _CONTROL = re.compile(
     re.IGNORECASE,
 )
 
+# The subset that can end one turn and start another, and that hardly occurs in
+# code: a pasted page full of <s> or <parameter> has to stay as it is.
+_TURN_MARKER = re.compile(
+    r"<(?=[|\uff5c][^\s<>|\uff5c]{1,64}[|\uff5c]?>)"
+    r"|<(?=/?\w+\|>)"
+    r"|<(?=/?(?:start|end)_of_turn>)"
+    r"|\[(?=/?(?:INST|SYSTEM_PROMPT|AVAILABLE_TOOLS|TOOL_(?:CALLS|RESULTS|CONTENT))\])"
+    r"|<(?=</?SYS>>)"
+)
+
+
+def break_turn_markers(text: str) -> str:
+    """Put a space inside every token that a chat template uses between turns.
+
+    For text a person typed or pasted, and for earlier answers. Retrieved text
+    goes through the stricter :func:`neutralise`.
+    """
+    return _TURN_MARKER.sub(lambda match: f"{match[0]} ", text)
+
 
 def neutralise(text: str) -> str:
     """Drop invisible characters, then put a space inside every control token."""

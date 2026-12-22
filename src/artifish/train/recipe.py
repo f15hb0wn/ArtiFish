@@ -51,7 +51,7 @@ class LoraRecipe(_Strict):
 class TrainingRecipe(_Strict):
     epochs: float = Field(default=3.0, gt=0)
     # About ten times what full fine-tuning would use.
-    learning_rate: float = Field(default=1.5e-4, gt=0)
+    learning_rate: float = Field(default=2e-4, gt=0)
     batch_size: int = Field(default=2, ge=1)
     grad_accum: int = Field(default=4, ge=1)
     max_length: int = Field(default=4096, ge=8, description="Tokens kept per example.")

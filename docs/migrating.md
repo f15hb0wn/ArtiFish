@@ -1,7 +1,8 @@
 # Migrating from 0.1
 
 Version 0.1 was a set of scripts that were edited before each run. Version 1.0 is one command with a
-settings file. The scripts remain in the repository for reference and are no longer maintained.
+settings file. The scripts were removed; they remain available in the
+[git history](https://github.com/f15hb0wn/ArtiFish/tree/a8f95162f7a137b3d502c521cd2754c0c7ce933d).
 
 | 0.1 script | 1.0 command |
 | --- | --- |
@@ -21,10 +22,21 @@ read as their new equivalents. For new setups, start from `settings.example.yaml
 
 ## Datasets
 
-Training data is now JSONL with a `messages` list. Convert the CSV files of 0.1 with:
+Training data is now JSONL with a `messages` list. The two 0.1 scripts wrote different kinds of CSV:
 
 ```bash
-artifish data convert old.csv --backslash-escapes -o data/all.jsonl
+# output.csv from precinct-to-syslog-dataset.py
+artifish data convert output.csv --backslash-escapes -o outputs/data/converted.jsonl
+# training_data.csv from syslog-to-parser-code.py
+artifish data convert training_data.csv -o outputs/data/converted.jsonl
+```
+
+`convert` does not hide anything. If the data came from real systems, sanitise it before you train on
+it, and list the names that cannot be recognised by their form in a protect file
+([example](../examples/data/protect.yaml)):
+
+```bash
+artifish data sanitize outputs/data/converted.jsonl --protect protect.yaml -o data/all.jsonl
 ```
 
 ## What will be different

@@ -4,7 +4,9 @@
 # Any setting can also come from the environment, which wins over this file:
 #   ARTIFISH_<SECTION>__<FIELD>, for example ARTIFISH_ENDPOINT__BASE_URL
 # Keep secrets in the environment or in settings.yaml, never in this file.
-# An unknown name is an error, so a typo cannot go unnoticed.
+# In this file and in such names, an unknown section or setting is an error, so a
+# typo does not go unnoticed. An empty value switches an optional setting off and
+# is an error for one that needs a value.
 
 hub:
   # Hugging Face token for gated or private models. HF_TOKEN works too.
@@ -21,7 +23,7 @@ model:
   # Question, history, retrieved text and answer together must fit in this.
   max_context_tokens: 8192
   # Reasoning counts towards this; reasoning models need room to finish.
-  max_new_tokens: 1536
+  max_new_tokens: 2048
   # 0 always picks the likeliest token; higher values vary more.
   temperature: 0.2
   top_p: 0.95
@@ -36,7 +38,8 @@ endpoint:
   max_retries: 3
 
 # The model that grades answers in `artifish eval`. Same fields as endpoint.
-# Use a different model from the one being graded.
+# Use a different model from the one being graded. Giving any of these a value
+# turns the judge on.
 # judge:
 #   base_url: http://127.0.0.1:8001/v1
 #   api_key:

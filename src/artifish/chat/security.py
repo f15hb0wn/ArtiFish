@@ -48,10 +48,7 @@ Send = Callable[[MutableMapping[str, Any]], Awaitable[None]]
 
 def check_exposure(chat: ChatSettings) -> None:
     """Refuse to start in a way that hands the model and documents to strangers."""
-    username = (chat.username or "").strip()
-    password = chat.password.get_secret_value() if chat.password else ""
-    if not password.strip():
-        password = ""
+    username, password = _credentials(chat)
     if not username and not password:
         if is_loopback(chat.host):
             return
@@ -72,12 +69,17 @@ def check_exposure(chat: ChatSettings) -> None:
         raise ConfigError("chat.password must differ from chat.username")
 
 
+def _credentials(chat: ChatSettings) -> tuple[str, str]:
+    """Username and password, where nothing but spaces counts as not set."""
+    password = chat.password.get_secret_value() if chat.password else ""
+    return (chat.username or "").strip(), password if password.strip() else ""
+
+
 def login_check(chat: ChatSettings) -> Callable[[str, str], bool] | None:
     """The login function for Gradio, or None when no login is configured."""
-    if chat.username is None or chat.password is None:
+    username, password = (part.encode() for part in _credentials(chat))
+    if not username or not password:
         return None
-    username = chat.username.strip().encode()
-    password = chat.password.get_secret_value().encode()
 
     def allowed(given_name: str, given_password: str) -> bool:
         # Compare both always, so timing does not reveal a correct username.

@@ -18,7 +18,7 @@ lora:
 
 training:
   epochs: 3
-  learning_rate: 1.5e-4  # about ten times a full fine-tuning rate
+  learning_rate: 2e-4    # about ten times a full fine-tuning rate
   scheduler: cosine
   warmup: 0.05           # fraction of all steps; 1 or more means steps
   batch_size: 4

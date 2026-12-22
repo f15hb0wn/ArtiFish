@@ -12,7 +12,13 @@ from typing import Any
 
 from artifish.chat.backends import ChatBackend
 from artifish.chat.feedback import FeedbackLog
-from artifish.chat.render import answer_markdown, notices_html, plain_markdown, sources_html
+from artifish.chat.render import (
+    answer_html,
+    notices_html,
+    plain_markdown,
+    question_html,
+    sources_html,
+)
 from artifish.chat.security import PageGuard, check_exposure, login_check
 from artifish.chat.session import (
     PRESETS,
@@ -59,6 +65,8 @@ _CSS = """
 .af-sources summary { cursor: pointer; font-size: 0.85rem; }
 .af-sources blockquote { margin: 4px 0; font-size: 0.85rem; white-space: pre-wrap;
   max-height: 14em; overflow: auto; }
+.af-message { white-space: normal; overflow-wrap: anywhere; }
+.af-typed { white-space: pre-wrap; }
 @media (max-width: 760px) {
   #af-columns { flex-direction: column; }
   #af-columns > .column { width: 100%; }
@@ -66,6 +74,50 @@ _CSS = """
   .main { padding: 12px !important; }
   #af-chat { height: 58vh; }
 }
+"""
+
+# Gradio copies a message by the HTML it was given, and also puts that HTML into
+# the label a screen reader announces. Copying should give the text of the
+# message, which data-source holds. The label only has to say who speaks: the
+# text follows as the content. It is never made from the text, so setting it
+# once settles it, whatever the message says.
+_SCRIPT = """
+(() => {
+  // A message is copied as HTML that starts with a key. An answer can imitate the
+  // HTML but not know a key. The key is looked up on the page and not fixed in this
+  // script, because a restarted server uses another one while the page stays open.
+  const wrapped = text => {
+    const start = /^<div class="(af-[0-9a-f]{32}) /.exec(text);
+    return start && document.querySelector(`#af-chat .af-message.${start[1]}`);
+  };
+  const plain = text => wrapped(text)
+    ? new DOMParser().parseFromString(text, 'text/html').body.firstElementChild.dataset.source
+    : text;
+  const clipboard = navigator.clipboard;
+  if (clipboard) {
+    const write = clipboard.writeText.bind(clipboard);
+    clipboard.writeText = text => write(plain(text));
+  }
+  // Without HTTPS there is no clipboard object, and Gradio copies from a text area.
+  document.addEventListener('copy', event => {
+    const text = event.target.value;
+    if (typeof text !== 'string' || !wrapped(text)) return;
+    event.clipboardData.setData('text/plain', plain(text));
+    event.preventDefault();
+  });
+  new MutationObserver(() => {
+    for (const speaker of ['user', 'bot']) {
+      const label = `${speaker}'s message`;
+      const wrong = `#af-chat [data-testid="${speaker}"]:not([aria-label="${label}"])`;
+      for (const message of document.querySelectorAll(wrong)) {
+        message.setAttribute('role', 'group');
+        message.setAttribute('aria-label', label);
+      }
+    }
+  }).observe(document, {
+    subtree: true, childList: true, attributes: true, attributeFilter: ['aria-label'],
+  });
+})();
 """
 
 
@@ -100,7 +152,7 @@ def launch(settings: Settings, backend: ChatBackend, grounding: Grounding) -> An
             theme=_theme(gr),
             # Not css=: Gradio limits that to the inner page, and the overflow
             # rule has to reach the outer containers.
-            head=f"<style>{_CSS}</style>",
+            head=f"<style>{_CSS}</style><script>{_SCRIPT}</script>",
         )
     except OSError as exc:
         raise ConfigError(
@@ -187,6 +239,8 @@ def build_app(settings: Settings, backend: ChatBackend, grounding: Grounding) ->
                     label="Conversation",
                     show_label=False,
                     height=None,
+                    # Messages arrive as HTML made by artifish.chat.render.
+                    render_markdown=False,
                     sanitize_html=True,
                     allow_tags=False,
                     latex_delimiters=[],  # "$" is common in shell commands and logs
@@ -328,9 +382,10 @@ def chat_messages(
     messages = []
     for exchange in session.exchanges:
         pending = "..." if exchange is working_on else "(no answer)"
+        answer = answer_html(exchange.answer) if exchange.answer else pending
         messages += [
-            {"role": "user", "content": plain_markdown(exchange.question)},
-            {"role": "assistant", "content": answer_markdown(exchange.answer) or pending},
+            {"role": "user", "content": question_html(exchange.question)},
+            {"role": "assistant", "content": answer},
         ]
     return messages
 

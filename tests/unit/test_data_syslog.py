@@ -21,6 +21,7 @@ from artifish.data.syslog import (
     Product,
     build_parser_examples,
     build_syslog_examples,
+    load_parser_rows,
     load_products,
     load_records,
     select_records,
@@ -85,6 +86,100 @@ def test_an_unknown_vendor_is_not_made_up():
     _, identify, explain = build([RECORD], products={})
     assert identify["messages"][1]["content"] == "Product: acme_fw"
     assert "from a product called acme_fw. " in explain["messages"][1]["content"]
+
+
+def test_an_account_named_like_the_product_does_not_stop_the_build():
+    records = [
+        {"streamName": "linux_auth", "message": "invalid user cisco", "userName": "cisco"},
+        {"streamName": "cisco_asa", "message": "Built inbound TCP connection"},
+    ]
+    sanitizer = Sanitizer()
+    products = {"cisco_asa": Product("ASA", "Cisco")}
+    result = build_syslog_examples(records, products=products, sanitizer=sanitizer)
+    assert sanitizer.find_leaks(result.examples) == []
+    assert sanitizer.kept_names == {"cisco"}
+    answers = [e["messages"][1]["content"] for e in result.examples]
+    assert "Product: ASA\nVendor: Cisco" in answers
+
+
+def test_only_products_in_the_data_keep_their_names():
+    record = {"streamName": "s", "message": "invalid user cisco", "userName": "cisco"}
+    text = json.dumps(build([record], products={"other": Product("ASA", "Cisco")}))
+    assert "cisco" not in text
+
+
+def test_a_protected_vendor_is_replaced_in_the_answers():
+    sanitizer = Sanitizer(organisations=["Acme"])
+    result = build_syslog_examples(select_records([RECORD]), products=PRODUCTS, sanitizer=sanitizer)
+    assert "Acme" not in json.dumps(result.examples)
+
+
+@pytest.mark.parametrize("name", ["syslog", "product", "witfoo", "fields", "Message", "vendor"])
+@pytest.mark.parametrize("listed", [False, True])
+def test_names_that_the_tasks_are_worded_with(name, listed):
+    """The fixed text of a task says nothing about the records."""
+    record = {"streamName": "auth", "message": f"session of {name} by x9", "userName": name}
+    sanitizer = Sanitizer(usernames=[name] if listed else [])
+    result = build_syslog_examples([record], products={}, sanitizer=sanitizer)
+    assert sanitizer.find_leaks(result.sources) == []
+    assert len(result.sources) == len(result.examples)
+    if listed:
+        assert name not in json.dumps(result.sources)
+
+    row = {"Product": "X", "Message": f"user={name} logged in", "Code": "a", "Test": "b"}
+    sanitizer = Sanitizer(usernames=[name] if listed else [])
+    result = build_parser_examples([row], sanitizer=sanitizer)
+    assert sanitizer.find_leaks(result.sources) == []
+    assert len(result.sources) == len(result.examples) == 4
+
+
+def test_a_log_server_in_the_header():
+    line = "Nov 03 08:14:02 syslog.bank.test sshd[99]: Failed password for bob from 203.0.113.9"
+    sanitizer = Sanitizer()
+    record = {"streamName": "auth", "message": line}
+    result = build_syslog_examples([record], products={}, sanitizer=sanitizer)
+    assert sanitizer.find_leaks(result.sources) == []
+    assert "bank" not in json.dumps(result.examples)
+
+
+def test_a_value_left_in_a_record_is_found():
+    record = {"streamName": "auth", "message": "tunnel northfieldvpn", "organization": "Northfield"}
+    sanitizer = Sanitizer()
+    result = build_syslog_examples([record], products={}, sanitizer=sanitizer)
+    assert {leak.row for leak in sanitizer.find_leaks(result.sources)} == {1}
+
+
+def test_a_stream_named_after_the_customer():
+    record = {"streamName": "acme_fw", "organization": "Acme", "message": "deny on acme edge"}
+    sanitizer = Sanitizer()
+    result = build_syslog_examples([record], products={}, sanitizer=sanitizer)
+    assert sanitizer.find_leaks(result.examples) == []
+    assert "acme" not in json.dumps(result.examples).lower()
+    stream = result.examples[0]["meta"]["family"]
+    assert result.examples[1]["messages"][1]["content"] == f"Product: {stream}"
+
+
+def test_half_a_character_is_repaired_in_every_field():
+    raw = {"streamName": "s", "message": "bad \ud83d x", "extra": {"k\udc00": ["\ud83d"]}}
+    (record,) = select_records([raw])
+    assert record["message"] == "bad \ufffd x"
+    assert record["extra"] == {"k\ufffd": ["\ufffd"]}
+
+
+@pytest.mark.parametrize("name", ["r.csv", "r.jsonl"])
+def test_an_export_in_another_encoding(tmp_path, name):
+    path = tmp_path / name
+    text = "streamName,message\nx,café\n" if name == "r.csv" else '{"message": "café"}\n'
+    path.write_bytes(text.encode("latin-1"))
+    with pytest.raises(DataError, match=rf"{name}: not UTF-8 text"):
+        list(load_records(path))
+
+
+def test_parser_rows_in_another_encoding(tmp_path):
+    path = tmp_path / "p.csv"
+    path.write_bytes("Product,Message,Code,Test\nX,café,a,b\n".encode("latin-1"))
+    with pytest.raises(DataError, match=r"p\.csv: not UTF-8 text"):
+        list(load_parser_rows(path))
 
 
 def test_unusable_records_are_skipped_and_sources_are_capped():

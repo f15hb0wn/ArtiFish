@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import zipfile
 
 import pytest
 
@@ -160,6 +161,29 @@ def test_xlsx_reads_every_sheet(tmp_path):
     assert extract(tmp_path / "a.xlsx").text == (
         "## Hosts\n\nhost | cpu\nhost: web-1 | cpu: 8\n\n## Notes\n\nfar away"
     )
+
+
+@pytest.mark.parametrize("size", ["A1", "A1:A3", "B2:B2"])
+def test_xlsx_with_a_wrong_recorded_size_is_read_completely(tmp_path, size):
+    openpyxl = pytest.importorskip("openpyxl")
+    book = openpyxl.Workbook()
+    book.active.append(["host", "owner"])
+    for number in range(5):
+        book.active.append([f"srv{number}", f"team{number}"])
+    book.save(tmp_path / "right.xlsx")
+    with (
+        zipfile.ZipFile(tmp_path / "right.xlsx") as right,
+        zipfile.ZipFile(tmp_path / "wrong.xlsx", "w") as wrong,
+    ):
+        for name in right.namelist():
+            data = right.read(name)
+            if name == "xl/worksheets/sheet1.xml":
+                assert b'<dimension ref="A1:B6"' in data
+                data = data.replace(b'ref="A1:B6"', f'ref="{size}"'.encode())
+            wrong.writestr(name, data)
+    text = extract(tmp_path / "wrong.xlsx").text
+    assert "host: srv4 | owner: team4" in text
+    assert text == extract(tmp_path / "right.xlsx").text
 
 
 @pytest.mark.parametrize("name", ["a.docx", "a.pptx", "a.xlsx"])

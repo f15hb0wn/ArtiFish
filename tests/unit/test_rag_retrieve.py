@@ -13,7 +13,7 @@ from artifish.cli import app
 from artifish.config import Settings
 from artifish.errors import ConfigError, DataError
 from artifish.rag.chunk import Chunk
-from artifish.rag.context import INSTRUCTIONS, render_context
+from artifish.rag.context import INSTRUCTIONS, break_turn_markers, render_context
 from artifish.rag.embed import (
     HashingEmbedder,
     SentenceTransformerEmbedder,
@@ -98,6 +98,32 @@ def test_passages_are_numbered_and_attributed():
     assert [line[:3] for line in lines[2:4]] == ["[1]", "[2]"]
     assert payload(lines[2]) == {"source": "a.md", "text": "one\ntwo"}
     assert render_context([], max_chars=4000) == ""
+
+
+@pytest.mark.parametrize(
+    "token",
+    ["<|im_start|>", "<|eot_id|>", "<|start_header_id|>",
+     "<\uff5cbegin\u2581of\u2581sentence\uff5c>",
+     "<|START_OF_TURN_TOKEN|>", "<|turn>", "<turn|>", "<start_of_turn>", "<end_of_turn>",
+     "[INST]", "[/INST]", "[SYSTEM_PROMPT]", "[AVAILABLE_TOOLS]", "[TOOL_CALLS]",
+     "[TOOL_RESULTS]", "[/TOOL_RESULTS]", "[TOOL_CONTENT]", "<<SYS>>", "<</SYS>>"],
+)  # fmt: skip
+def test_turn_markers_are_broken_in_typed_text(token):
+    broken = break_turn_markers(f"a {token} b")
+    assert token not in broken
+    assert broken.replace(" ", "") == f"a{token}b"
+    # Joining what is left must not make a new one.
+    assert token not in break_turn_markers(f"{token[0]}{token}{token[1:]}")
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["<s>old</s>", "<function name='f'>", "<parameter>", "<tools/>", "[IMG]", "f <| g <| x",
+     "a |> b", "<b>|</b>", "[inst]\nport=1", "x << SYS >> y", "<think>",
+     "[TOOL_PATH]\nx=1", "[TOOL_ERROR] failed"],
+)  # fmt: skip
+def test_ordinary_code_and_markup_is_not_changed(code):
+    assert break_turn_markers(code) == code
 
 
 @pytest.mark.parametrize("newline", ["\n", "\r", "\x85", "\u2028", "\u2029", "\x0b", "\x1e"])
@@ -238,6 +264,7 @@ def test_models_are_chosen_by_settings():
     assert isinstance(open_embedder(rag(embedding_model="hashing")), HashingEmbedder)
     assert isinstance(open_embedder(rag()), SentenceTransformerEmbedder)
     assert isinstance(open_reranker(rag(reranker_model=None)), NoRerank)
+    assert isinstance(open_reranker(rag(reranker_model="")), NoRerank)
     assert isinstance(open_reranker(rag(reranker_model="lexical")), LexicalReranker)
     assert isinstance(open_reranker(rag()), CrossEncoderReranker)
 

@@ -7,10 +7,23 @@ import json
 import os
 import tempfile
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from artifish.errors import DataError
+
+
+@contextmanager
+def utf8_required(path: Path) -> Iterator[None]:
+    """Turn a decoding error into one line that names the file."""
+    try:
+        yield
+    except UnicodeDecodeError as exc:
+        raise DataError(
+            f"{path}: not UTF-8 text ({exc.reason}). Convert it first, for example with "
+            "'iconv -f WINDOWS-1252 -t UTF-8'"
+        ) from None
 
 
 def read_jsonl(path: Path | str) -> Iterator[dict[str, Any]]:
@@ -18,7 +31,7 @@ def read_jsonl(path: Path | str) -> Iterator[dict[str, Any]]:
     path = Path(path)
     if not path.is_file():
         raise DataError(f"{path}: file not found")
-    with path.open(encoding="utf-8") as handle:
+    with utf8_required(path), path.open(encoding="utf-8") as handle:
         for number, line in enumerate(handle, start=1):
             if not line.strip():
                 continue
@@ -39,14 +52,29 @@ def atomic_write_text(path: Path | str, text: str) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
-        # mkstemp creates 0600; restore the mode a normal open() would have given.
-        umask = os.umask(0)
-        os.umask(umask)
-        Path(tmp).chmod(0o666 & ~umask)
+        Path(tmp).chmod(_default_mode())  # mkstemp creates 0600
         Path(tmp).replace(path)
     except BaseException:
         Path(tmp).unlink(missing_ok=True)
         raise
+
+
+def _default_mode() -> int:
+    """The mode a normal open() gives to a new file."""
+    umask = os.umask(0)
+    os.umask(umask)
+    return 0o666 & ~umask
+
+
+def apply_default_modes(directory: Path) -> None:
+    """Make files readable that a library created through a private temporary file.
+
+    A model server often runs as another user than the one who trained.
+    """
+    mode = _default_mode()
+    for path in directory.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            path.chmod(mode)
 
 
 def write_json(path: Path | str, value: Any) -> None:

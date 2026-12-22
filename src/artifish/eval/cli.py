@@ -64,6 +64,12 @@ def run(
     allow_self_judge: Annotated[
         bool, typer.Option("--allow-self-judge", help="Let a model grade its own answers.")
     ] = False,
+    allow_url_change: Annotated[
+        bool,
+        typer.Option(
+            "--allow-url-change", help="Resume although the same model now has another address."
+        ),
+    ] = False,
     rubric: Annotated[
         Path | None, typer.Option(help="Your own judge rubric (Markdown, 1 to 5 scale).")
     ] = None,
@@ -103,6 +109,7 @@ def run(
                 concurrency=concurrency,
                 judge=judge,
                 allow_self_judge=allow_self_judge,
+                allow_url_change=allow_url_change,
                 prompts_file=str(prompts),
                 adapter_sha256=digest,
                 progress=lambda done, total: bar.update(task, completed=done, total=total),
@@ -110,6 +117,7 @@ def run(
     finally:
         if judge is not None:
             judge.client.close()
+    _show_reuse(result, output, adapter_known=digest is not None)
     _show_run(result, chosen, as_json=as_json)
     if problems := result.problems():
         raise EndpointError(
@@ -214,6 +222,21 @@ def _judge(settings: Settings, rubric: Path | None) -> Judge | None:
     return Judge(ChatClient(settings.judge), text) if settings.judge else None
 
 
+def _show_reuse(result: ScoredRun, output: Path, *, adapter_known: bool) -> None:
+    """A run knows its model by name only, so the user has to notice a replaced one."""
+    if not result.reused:
+        return
+    total = len(result.manifest.expected())
+    if result.reused == total:
+        text = f"nothing was asked: {output} already held all {total} answers"
+    else:
+        text = f"reused {result.reused} of {total} answers from {output}"
+    text += ". If the served model has changed since, use a new --out"
+    if not adapter_known:
+        text += "; with --adapter, changed adapter files are detected"
+    err.print(f"note: {text}", markup=False)
+
+
 def _show_run(result: ScoredRun, prompts: list[EvalPrompt], *, as_json: bool) -> None:
     means = result.prompt_means()
     rows = [row for scored in result.scored.values() for row in scored]
@@ -229,6 +252,7 @@ def _show_run(result: ScoredRun, prompts: list[EvalPrompt], *, as_json: bool) ->
             "score": mean,
             "score_ci": interval,
             "pass_rate": passed,
+            "reused": result.reused,
             "truncated": result.truncated_share(),
             "problems": result.problems(),
         }

@@ -131,6 +131,28 @@ def test_bench_command_exits_non_zero_on_errors(server):
     assert "ended before" in result.stdout
 
 
+def test_reported_errors_mask_a_password_in_the_url(server):
+    server.failures = [(500, {"error": "x"})]
+    config = BenchConfig(model="base-model", **{**SMALL, "concurrency": (1,)}, warmup_requests=0)
+    url = server.base_url.replace("://", "://ops:hunter2pw@")
+    report = run_bench(EndpointSettings(base_url=url, max_retries=0), config)
+    assert report.errors == 1
+    assert "hunter2pw" not in json.dumps(report.to_dict()) + to_markdown(report)
+
+
+def test_the_recorded_server_command_masks_passwords_in_urls(server, tmp_path):
+    recipe = tmp_path / "serve.yaml"
+    recipe.write_text(
+        f"model: org/base\nserved_model_name: base-model\nport: {server.root.rsplit(':', 1)[1]}\n"
+        'extra_args: ["--otlp-traces-endpoint=http://ops:hunter2pw@traces:4317"]\n'
+    )
+    args = ["serve", "bench", "--recipe", str(recipe), "--concurrency", "1", "--requests", "1"]
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 0, result.output
+    assert "@traces:4317" in result.stdout
+    assert "hunter2pw" not in result.output
+
+
 @pytest.mark.parametrize("value", ["", "0", "a", "1,,2"])
 def test_bad_concurrency_is_refused(server, value):
     args = ["serve", "bench", "--url", server.base_url, "--concurrency", value]

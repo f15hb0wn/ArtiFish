@@ -2,48 +2,151 @@
 
 Questions, answers and retrieved passages can all carry text written by an
 attacker: that is what a log line is. The browser must show it, not run it.
-Escaping here is the first layer; the page's content security policy (see
-:mod:`artifish.chat.security`) is the second and does not depend on this
-module agreeing with the browser about how Markdown is parsed.
+
+Markdown is therefore turned into HTML here and not in the browser. Escaping
+the source and leaving the parsing to the page would only hold while both
+agree on what is code and what is markup, and they differ in the corners. In
+the HTML made here every tag is written by the renderer, and every "<" of the
+text is an entity, so no later parser can find a tag in it. The page's
+sanitiser and its content security policy (see :mod:`artifish.chat.security`)
+are further layers.
 """
 
 from __future__ import annotations
 
 import html
 import re
-from collections.abc import Callable, Iterable, Sequence
+import secrets
+from collections.abc import Iterable, Sequence
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
+
+from markdown_it import MarkdownIt
+from markdown_it.renderer import RendererHTML
+from markdown_it.rules_core import StateCore
+from markdown_it.token import Token
+from markdown_it.utils import EnvType, OptionsDict
 
 if TYPE_CHECKING:
     from artifish.rag.retrieve import Passage
 
 _EXCERPT_CHARS = 600
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})([^\n]*)$")
-_CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)", re.DOTALL)
 _INLINE_MARKUP = re.compile(r"[\\`*_\[\]|~<&]")
 _BLOCK_MARKUP = re.compile(r"^([#>+=-]|\d+(?=[.)]))", re.MULTILINE)
 _INDENT = re.compile(r"^[ \t]+", re.MULTILINE)
-_RAW_HTML = re.compile(r"<(?!https?://[^\s<>]+>)")  # <https://...> is Markdown for a link
 _CONTROL = re.compile(r"[\x00-\x20\x7f-\x9f]")
+_ADDRESS = re.compile(r"\bhttps?://[^\s<>\"'`\\]+")
+
+#: How every message starts. The script of the page looks for it, to copy
+#: ``data-source`` instead of the HTML. The random part keeps text that merely
+#: looks like a message from being taken for one.
+MESSAGE_START = f'<div class="af-{secrets.token_hex(16)}'
+
+# The class names make the page's own copy handler and its styles apply. It
+# copies the text next to the button, so the button must contain none.
+_COPY_BUTTON = (
+    '<button type="button" class="copy_code_button" title="Copy code" aria-label="Copy code">'
+    '<span class="copy-text"><svg viewBox="0 0 16 16" width="15" height="15" fill="none" '
+    'stroke="currentColor" aria-hidden="true"><path d="M5.5 5.5h8v8h-8zM3.5 10.5h-1v-8h8v1"/>'
+    '</svg></span><span class="check"><svg viewBox="0 0 16 16" width="15" height="15" '
+    'fill="none" stroke="currentColor" aria-hidden="true"><path d="M3 8l3.5 3.5L13 5"/></svg>'
+    "</span></button>"
+)
 
 
-def answer_markdown(text: str) -> str:
-    """Keep the Markdown of an answer but neutralise raw HTML and images.
+def answer_html(text: str) -> str:
+    """The Markdown of an answer as HTML, with HTML in the answer shown as text.
 
-    Images are turned into links: a browser fetches an image without asking,
-    which lets a prompt injection send the conversation to someone else's
-    server through the image address.
+    Images become links: a browser fetches an image without asking, which lets
+    a prompt injection send the conversation to someone else's server through
+    the image address. Diagrams are shown as their source for the same reason.
     """
-    return _outside_fences(text, _neutralise)
+    return _message("prose", _MARKDOWN.render(text), source=text)
+
+
+def question_html(text: str) -> str:
+    """A message exactly as it was typed or pasted."""
+    return _message("af-typed", html.escape(text), source=text)
+
+
+def _message(kind: str, body: str, *, source: str) -> str:
+    start = f'{MESSAGE_START} af-message {kind}" data-source="{html.escape(source)}">'
+    message = f"{start}{body}</div>"
+    # Gradio re-indents multi-line text, which would damage code.
+    return message.replace("\n", "&#10;").replace("\t", "&#9;").replace("\r", "&#13;")
+
+
+class _Renderer(RendererHTML):
+    def link_open(
+        self, tokens: Sequence[Token], idx: int, options: OptionsDict, env: EnvType
+    ) -> str:
+        if not tokens[idx].attrs.get("href"):
+            return "<a>"  # "[text]()"; an empty address would lead back to this page
+        tokens[idx].attrSet("target", "_blank")
+        tokens[idx].attrSet("rel", "noopener noreferrer nofollow")
+        return self.renderToken(tokens, idx, options, env)
+
+    def code_block(
+        self, tokens: Sequence[Token], idx: int, options: OptionsDict, env: EnvType
+    ) -> str:
+        code = html.escape(tokens[idx].content)
+        return f'<div class="code_wrap">{_COPY_BUTTON}<pre><code>{code}</code></pre></div>\n'
+
+    # No class for the language: the page would take it as a request to draw.
+    fence = code_block
+
+
+class _Markdown(MarkdownIt):
+    def __init__(self) -> None:
+        super().__init__("commonmark", {"html": False, "breaks": True}, renderer_cls=_Renderer)
+        self.enable(["table", "strikethrough"])
+        self.disable(["html_block", "html_inline", "image"])
+        self.core.ruler.push("bare_addresses", _link_addresses)
+
+    def validateLink(self, url: str) -> bool:
+        return is_web_link(url)
+
+    def normalizeLinkText(self, link: str) -> str:
+        return link  # as written: decoding would show a look-alike name as the real one
+
+
+def _link_addresses(state: StateCore) -> None:
+    """Make web addresses in ordinary text clickable."""
+    for block in state.tokens:
+        inside_link = 0
+        tokens: list[Token] = []
+        for token in block.children or ():
+            inside_link += {"link_open": 1, "link_close": -1}.get(token.type, 0)
+            if token.type == "text" and not inside_link:
+                tokens += _split_addresses(state.md, token)
+            else:
+                tokens.append(token)
+        if block.children:
+            block.children = tokens
+
+
+def _split_addresses(md: MarkdownIt, token: Token) -> Iterable[Token]:
+    end = 0
+    for match in _ADDRESS.finditer(token.content):
+        address = match.group().rstrip(".,;:!?*_~|]}")
+        if address.endswith(")") and "(" not in address:
+            address = address.rstrip(").,;:!?")
+        target = md.normalizeLink(address)
+        if not md.validateLink(target):
+            continue
+        yield Token("text", "", 0, content=token.content[end : match.start()])
+        yield Token("link_open", "a", 1, attrs={"href": target})
+        yield Token("text", "", 0, content=address)
+        yield Token("link_close", "a", -1)
+        end = match.start() + len(address)
+    yield Token("text", "", 0, content=token.content[end:])
+
+
+_MARKDOWN = _Markdown()
 
 
 def plain_markdown(text: str) -> str:
-    """Escape ``text`` completely, so a pasted log line looks as it was typed.
-
-    Only characters that would act as markup are escaped, because screen
-    readers are given this text as it is.
-    """
+    """Escape ``text`` for a place that expects Markdown."""
     text = _INLINE_MARKUP.sub(_entity, text)
     text = _INDENT.sub(lambda m: "&nbsp;" * len(m.group().expandtabs(4)), text)
     return _BLOCK_MARKUP.sub(_block_entity, text)
@@ -92,50 +195,3 @@ def _source_item(passage: Passage) -> str:
         f"<li>{label}<details><summary>Show excerpt</summary>"
         f"<blockquote>{html.escape(excerpt)}</blockquote></details></li>"
     )
-
-
-def _outside_fences(text: str, change: Callable[[str], str]) -> str:
-    """Apply ``change`` to everything except fenced code blocks.
-
-    A fence that has not been closed yet, as happens while an answer streams,
-    runs to the end of the text.
-    """
-    out: list[str] = []
-    prose: list[str] = []
-    fence = ""
-
-    def flush() -> None:
-        if prose:
-            out.append(change("\n".join(prose)))
-            prose.clear()
-
-    for line in text.split("\n"):
-        match = _FENCE.match(line)
-        if fence:
-            out.append(line)
-            if match and match[1].startswith(fence) and not match[2].strip():
-                fence = ""
-        elif match and not (match[1][0] == "`" and "`" in match[2]):
-            flush()
-            fence = match[1]
-            # The page would draw a Mermaid diagram, and diagrams can hold
-            # links and images; showing the source avoids that.
-            out.append(re.sub("mermaid", "text", line, flags=re.IGNORECASE))
-        else:
-            prose.append(line)
-    flush()
-    return "\n".join(out)
-
-
-def _neutralise(prose: str) -> str:
-    out: list[str] = []
-    end = 0
-    for span in _CODE_SPAN.finditer(prose):
-        out += [_neutralise_text(prose[end : span.start()]), span.group()]
-        end = span.end()
-    out.append(_neutralise_text(prose[end:]))
-    return "".join(out)
-
-
-def _neutralise_text(text: str) -> str:
-    return _RAW_HTML.sub("&lt;", text).replace("![", "&#33;[")

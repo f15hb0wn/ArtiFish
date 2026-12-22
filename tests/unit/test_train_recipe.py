@@ -23,7 +23,7 @@ def test_defaults_follow_the_lora_guidance(tmp_path):
     recipe = load_recipe(write(tmp_path / "r.yaml", MINIMAL))
     assert set(recipe.lora.target_modules) == set(ALL_PROJECTIONS)
     assert 16 <= recipe.lora.rank <= 32
-    assert recipe.training.learning_rate == pytest.approx(1.5e-4)
+    assert recipe.training.learning_rate == pytest.approx(2e-4)
     assert recipe.training.scheduler == "cosine"
     assert recipe.training.packing is False
     assert recipe.training.train_on == "assistant"

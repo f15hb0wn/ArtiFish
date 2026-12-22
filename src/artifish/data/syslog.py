@@ -9,6 +9,7 @@ name the product, and explain the message.
 from __future__ import annotations
 
 import json
+import re
 from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -21,6 +22,8 @@ from artifish.errors import DataError
 from artifish.fsio import read_jsonl, sha256_text
 
 Record = dict[str, Any]
+
+_SURROGATE = re.compile("[\ud800-\udfff]")
 
 DEFAULT_PER_STREAM = 1000
 PARSER_COLUMNS = ("Product", "Message", "Code", "Test")
@@ -129,7 +132,17 @@ def canonical_record(raw: Record) -> Record | None:
         return None
     if not isinstance(stream, str) or not stream.strip() or stream == "unknown":
         return None
-    return record
+    repaired: Record = _repair(record)
+    return repaired
+
+
+def _repair(value: Any) -> Any:
+    """Replace halves of surrogate pairs, left where a log line was cut inside an emoji."""
+    if isinstance(value, str):
+        return _SURROGATE.sub("\ufffd", value)
+    if isinstance(value, dict):
+        return {_repair(k): _repair(v) for k, v in value.items()}
+    return [_repair(v) for v in value] if isinstance(value, list) else value
 
 
 def select_records(
@@ -150,6 +163,10 @@ def select_records(
 class BuildResult:
     examples: list[Example]
     records: int
+    #: Per example the cleaned values it was made of, to search for leaks. The
+    #: fixed text around them ("Identify this syslog message") would be mistaken
+    #: for a leak if an account were called "syslog".
+    sources: list[Any]
 
 
 def build_syslog_examples(
@@ -163,14 +180,27 @@ def build_syslog_examples(
     be found in the messages.
     """
     originals = list(records)
+    # Only products that occur in the answers, to exempt as few names as possible.
+    known = {s: products[s] for r in originals if (s := r["streamName"]) in products}
+    for product in known.values():
+        sanitizer.keep(name for name in (product.name, product.vendor) if name)
     for record in originals:
         sanitizer.learn(record)
-    examples = []
+    examples: list[Example] = []
+    sources: list[Any] = []
     for record in originals:
-        product = products.get(record["streamName"]) or Product(record["streamName"], None)
         cleaned = sanitizer.clean({k: v for k, v in record.items() if not _is_internal(k)})
-        examples += record_examples(cleaned, product)
-    return BuildResult(examples, len(originals))
+        listed = known.get(record["streamName"])
+        product = (
+            # The caller may have asked to protect the name of a vendor.
+            Product(sanitizer.clean(listed.name), sanitizer.clean(listed.vendor))
+            if listed
+            else Product(cleaned["streamName"], None)
+        )
+        built = record_examples(cleaned, product)
+        examples += built
+        sources += [[cleaned, product.name, product.vendor]] * len(built)
+    return BuildResult(examples, len(originals), sources)
 
 
 def _is_internal(key: str) -> bool:
@@ -216,7 +246,8 @@ def build_parser_examples(rows: Iterable[dict[str, str]], *, sanitizer: Sanitize
     for row in originals:
         sanitizer.learn(row)
     cleaned = [sanitizer.clean(row) for row in originals]
-    return BuildResult([e for row in cleaned for e in parser_examples(row)], len(originals))
+    pairs = [(example, row) for row in cleaned for example in parser_examples(row)]
+    return BuildResult([e for e, _ in pairs], len(originals), [row for _, row in pairs])
 
 
 def parser_examples(row: dict[str, str]) -> list[Example]:

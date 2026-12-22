@@ -6,15 +6,17 @@ import shutil
 import ssl
 import subprocess
 import time
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
 
 pytest.importorskip("cassandra")
 
-from artifish.config import CassandraSettings
+from artifish.config import CassandraSettings, Settings
 from artifish.errors import ConfigError, EndpointError
 from artifish.rag import store as store_module
+from artifish.rag.ingest import run_ingest
 from artifish.rag.store import CassandraStore, IndexSpec
 from unit.test_rag_store import SPEC, PersistentStoreContract, chunk
 
@@ -76,6 +78,37 @@ def test_interrupted_creation_is_completed(server):
     store.upsert([chunk("a", 0, "x")], [[1.0, 0.0, 0.0]])
     assert len(store.query([1.0, 0.0, 0.0], 1)) == 1
     store.close()
+
+
+def test_a_dropped_table_is_not_mistaken_for_a_full_index(server):
+    """The catalog row outlives a table that was dropped by hand."""
+    first = CassandraStore(server, "dropped", spec=SPEC, create=True)
+    first._session.execute(f"DROP TABLE {first._table}")
+    first.close()
+    settings = Settings(cassandra=server, rag={"store": "cassandra", "collection": "dropped"})
+    assert store_module.drop_collection(settings) is None
+    # Another model too: the old description must not come back either.
+    other = IndexSpec("model-b", 4)
+    second = CassandraStore(server, "dropped", spec=other, create=True)
+    assert second.info().index_id != first.info().index_id
+    assert (second.info().embedding_model, second.info().dimension) == ("model-b", 4)
+    # Creating again, as a second ingest starting at the same time does, changes nothing.
+    assert second._create(other, server.replication) == second.info()
+    second.close()
+
+
+def test_ingest_fills_the_index_again_after_a_dropped_table(server, tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs/a.txt").write_text("isolate the host")
+    rag = {"store": "cassandra", "collection": "refill", "embedding_model": "hashing"}
+    rag |= {"data_dir": tmp_path / "docs", "state_dir": tmp_path / "state"}
+    settings = Settings(cassandra=server, rag=rag)
+    for rebuild in (False, False, True):
+        report = run_ingest(settings, rebuild=rebuild)
+        assert (report.added, report.chunks_written) == (["a.txt"], 1)
+        with closing(store_module.open_store(settings)) as store:
+            assert store.count() == 1
+            store._session.execute(f"DROP TABLE {store._table}")
 
 
 def test_many_chunks_are_written_replaced_and_found(server):

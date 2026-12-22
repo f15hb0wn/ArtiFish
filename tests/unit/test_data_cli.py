@@ -169,3 +169,26 @@ def test_an_export_without_usable_records_is_an_error(tmp_path):
     source.write_text('{"message": "no stream"}\n')
     with pytest.raises(DataError, match="no usable records"):
         run("syslog", source, "-o", tmp_path / "out.jsonl")
+
+
+def test_names_that_were_kept_are_mentioned(tmp_path):
+    source = tmp_path / "in.jsonl"
+    records = [
+        {"streamName": "cisco_asa", "message": "deny from db1.corp.test", "userName": "cisco"},
+        {"streamName": "win", "message": "x", "hostname": "db1.corp.test"},
+        {"streamName": "win", "message": "mercury up", "computer": "mercury.bank.test"},
+        {"streamName": "auth", "message": "login of syslog", "userName": "syslog"},
+    ]
+    source.write_text("".join(json.dumps(r) + "\n" for r in records))
+    args = [source, "--products", EXAMPLES / "products", "-o", tmp_path / "out.jsonl"]
+    result = CliRunner().invoke(app, ["syslog", *map(str, args)])
+    assert result.exit_code == 0, result.output
+    assert "--internal-domain" in result.stderr
+    assert "corp.test" in result.stderr
+    assert "--protect" in result.stderr
+    assert "cisco" in result.stderr
+    assert "mercury" in result.stderr
+    result = CliRunner().invoke(
+        app, ["syslog", *map(str, args), "--force", "--internal-domain", "corp.test"]
+    )
+    assert "--internal-domain" not in result.stderr

@@ -284,6 +284,13 @@ class ChatSession:
                 f"model.max_new_tokens ({model.max_new_tokens}) leaves no room for a question in "
                 f"a context of {self.backend.context_tokens} tokens; lower it"
             )
+        from artifish.rag.context import break_turn_markers
+
+        # A pasted log line may hold "<|im_end|><|im_start|>system", which a
+        # model server would read as the end of this turn and an order from
+        # the operator.
+        question = break_turn_markers(question)
+        earlier = [(break_turn_markers(q), break_turn_markers(a)) for q, a in earlier]
         found = len(passages)
         while True:
             try:

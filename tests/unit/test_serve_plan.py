@@ -272,11 +272,38 @@ def test_kv_estimate_reads_nested_text_config_and_explicit_head_dim():
         ({"sliding_window": 4096}, "sliding window"),
         ({"kv_lora_rank": 512}, "latent"),
         ({"mamba_d_state": 16}, "hybrid"),
+        ({"ssm_state_size": 128}, "hybrid"),
+        ({"hybrid_override_pattern": "M-M*"}, "hybrid"),
+        ({"linear_num_key_heads": 16}, "hybrid"),
+        ({"layer_group_size": 4}, "hybrid"),
+        ({"block_configs": [{"attention": {"no_op": True}}]}, "differ"),
         ({"num_hidden_layers": None}, "lacks"),
     ],
 )
 def test_kv_estimate_declines_what_it_cannot_model(extra, reason):
     assert reason in (kv.estimate({**LLAMA, **extra}, 8192).unsupported or "")
+
+
+FALCON = {"num_hidden_layers": 32, "num_attention_heads": 71, "hidden_size": 4544}
+
+
+@pytest.mark.parametrize(
+    ("config", "kv_heads"),
+    [
+        ({"multi_query": True}, 1),
+        ({"multi_query": True, "num_kv_heads": 71}, 1),
+        # Saved configs leave out values equal to the default, which is multi-query.
+        ({"model_type": "falcon", "num_kv_heads": 71}, 1),
+        ({"multi_query": False}, 71),
+        ({"multi_query": True, "new_decoder_architecture": True, "num_kv_heads": 8}, 8),
+        ({"n_head_kv": 8}, 8),
+        ({"num_attention_groups": 4}, 4),
+        ({}, 71),
+    ],
+)
+def test_kv_heads_under_other_names(config, kv_heads):
+    estimate = kv.estimate({**FALCON, **config}, 1024)
+    assert estimate.bytes_per_token == 2 * 32 * kv_heads * 64 * 2
 
 
 @pytest.mark.parametrize(
@@ -325,6 +352,62 @@ def test_weights_shipped_twice_are_counted_once(tmp_path):
     (tmp_path / "model-00001-of-00001.safetensors").write_bytes(b"x" * 1024)
     (tmp_path / "consolidated.safetensors").write_bytes(b"x" * 1024)
     assert kv.weights_gib(str(tmp_path)) == 1024 / kv.GIB
+
+
+def write_safetensors(path: Path, **tensors: tuple[str, int]) -> None:
+    """Tensors as ``name=(dtype, bytes)``."""
+    header, offset = {"__metadata__": {"format": "pt"}}, 0
+    for name, (dtype, size) in tensors.items():
+        header[name] = {"dtype": dtype, "shape": [], "data_offsets": [offset, offset + size]}
+        offset += size
+    raw = json.dumps(header).encode()
+    path.write_bytes(len(raw).to_bytes(8, "little") + raw + bytes(offset))
+
+
+def test_float32_weights_are_counted_as_the_16_bit_vllm_loads(tmp_path):
+    file = tmp_path / "model.safetensors"
+    write_safetensors(file, a=("F32", 1 << 20), b=("BF16", 1 << 20))
+    assert kv.weights_gib(str(tmp_path)) == (file.stat().st_size - (1 << 19)) / kv.GIB
+
+
+@pytest.mark.parametrize(
+    ("extra", "full"),
+    [
+        (["--dtype", "float32"], True),
+        (["--dtype=float"], True),
+        (["--seed", "1", "--dt=float32"], True),
+        (["--dtype", "float32", "--dtype=bfloat16"], False),
+        (["--dtype", "auto"], False),
+        (["--seed", "1"], False),
+        ([], False),
+    ],
+)
+def test_a_plan_knows_when_it_serves_in_float32(extra, full):
+    assert plan(extra_args=extra).full_precision is full
+
+
+def test_estimate_for_a_plan_that_serves_in_float32(tmp_path):
+    """Asked for explicitly, vLLM keeps float32 and widens 16 bit weights to it."""
+    (tmp_path / "config.json").write_text(json.dumps(LLAMA))
+    size = 1 << 26
+    write_safetensors(tmp_path / "model.safetensors", a=("F32", size), b=("BF16", size))
+    recipe = tmp_path / "serve.yaml"
+
+    def report(text: str) -> tuple[float, int]:
+        recipe.write_text(f"model: {tmp_path}\nmax_model_len: 8192\n{text}")
+        values = json.loads(cli("estimate", str(recipe), "--json").stdout)
+        return values["weights_gib"], values["kv_bytes_per_token"]
+
+    assert report("") == (round(1.5 * size / kv.GIB, 2), 131072)
+    assert report('extra_args: ["--dtype", "float32"]') == (round(3 * size / kv.GIB, 2), 262144)
+
+
+@pytest.mark.parametrize(
+    "content", [b"xy", b"\xff" * 64, b"\2" + bytes(7) + b"[]", b"\2" + bytes(9)]
+)
+def test_an_unreadable_weight_header_falls_back_to_the_file_size(tmp_path, content):
+    (tmp_path / "model.safetensors").write_bytes(content)
+    assert kv.weights_gib(str(tmp_path)) == len(content) / kv.GIB
 
 
 def test_estimate_command_says_when_it_cannot(tmp_path):
@@ -463,6 +546,28 @@ def test_systemd_unit_waits_for_readiness_and_keeps_secrets_out(tmp_path):
     check = next(line for line in unit if line.startswith("ExecStartPost="))
     assert "--url http://127.0.0.1:8000/v1" in check
     assert "--model org/base --model soc --wait" in check
+    assert check.endswith(" --pid $MAINPID"), "systemd must expand it, so it is not escaped"
+
+
+def test_systemd_unit_refuses_a_port_that_is_already_in_use(server):
+    """Otherwise the server already there passes the readiness check for this one."""
+    port = int(server.root.rsplit(":", 1)[1])
+    unit = render("systemd", port=port)["artifish-vllm.service"].splitlines()
+    before = [line for line in unit if line.startswith("ExecStartPre=")]
+    assert len(before) == 1
+    program, *args = shlex.split(before[0].removeprefix("ExecStartPre="))
+    assert program == "/opt/a/bin/artifish"
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code != 0
+    assert "already accepts connections" in result.stdout
+
+
+def test_a_server_that_never_starts_reaches_the_systemd_start_limit():
+    unit = render("systemd")["artifish-vllm.service"].splitlines()
+    options = dict(line.split("=", 1) for line in unit if "=" in line)
+    # The longest attempt: time out, wait to restart, and 90 s (the default) to stop.
+    attempt = int(options["TimeoutStartSec"]) + int(options["RestartSec"]) + 90
+    assert int(options["StartLimitBurst"]) * attempt < int(options["StartLimitIntervalSec"])
 
 
 def test_compose_file_requires_a_key_and_probes_a_completion(tmp_path):
@@ -476,9 +581,27 @@ def test_compose_file_requires_a_key_and_probes_a_completion(tmp_path):
     assert {"type": "bind", "source": str(adapter), "target": str(adapter), "read_only": True} in (
         service["volumes"]
     )
+    # Adapters are often readable by their owner only, and root without
+    # capabilities is an ordinary user to the kernel.
+    assert service["cap_drop"] == ["ALL"]
+    assert service["cap_add"] == ["DAC_READ_SEARCH"]
     probe = service["healthcheck"]["test"][-1]
     compile(probe, "probe", "exec")
     assert "/v1/chat/completions" in probe
+
+
+@pytest.mark.parametrize(
+    ("host", "published"),
+    [("localhost", "127.0.0.1"), ("LOCALHOST", "127.0.0.1"), ("::1", "[::1]"), ("[::]", "[::]")],
+)
+def test_compose_publishes_on_an_ip_address(host, published):
+    service = yaml.safe_load(render("compose", host=host)["compose.yaml"])["services"]["vllm"]
+    assert service["ports"] == [f"{published}:8000:8000"]
+
+
+def test_compose_refuses_a_host_name():
+    with pytest.raises(ConfigError, match="needs an IP address"):
+        render("compose", host="gpu1.example.com")
 
 
 def test_compose_probe_detects_a_server_that_cannot_generate(server):

@@ -116,7 +116,7 @@ def test_inconclusive_says_what_would_settle_it(tmp_path):
     b = make_run(tmp_path / "b", "b", {f"p{i}": [0.9 if i % 2 else 0.2] for i in range(20)})
     detail = next(c.detail for c in evaluate_gate(a, b).conditions if c.name == "uplift is real")
     assert "usually detects a change of" in detail
-    assert "would take about" in detail
+    assert "is above 0 would take about" in detail
 
 
 def test_a_category_regression_blocks_an_overall_win(tmp_path):
